@@ -1,0 +1,903 @@
+[CmdletBinding()]
+param(
+    [string]$PostgresAdminUrl = $env:S2AM_QA_POSTGRES_ADMIN_URL,
+    [string]$MockBaseUrl = ""
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($PostgresAdminUrl)) {
+    $PostgresAdminUrl = "postgres://s2amtest@127.0.0.1:55432/postgres?sslmode=disable"
+}
+
+$ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$RunID = [Guid]::NewGuid().ToString("N")
+$DatabaseName = "s2am_qa_$RunID"
+$TempRoot = Join-Path ([IO.Path]::GetTempPath()) "s2am-go-qa-$RunID"
+$IsWindowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+$ExecutableSuffix = if ($IsWindowsHost) { ".exe" } else { "" }
+$AppBinary = Join-Path $TempRoot "s2am-go$ExecutableSuffix"
+$MockBinary = Join-Path $TempRoot "fake-sub2api$ExecutableSuffix"
+$AppStdout = Join-Path $TempRoot "app.stdout.log"
+$AppStderr = Join-Path $TempRoot "app.stderr.log"
+$MockStdout = Join-Path $TempRoot "mock.stdout.log"
+$MockStderr = Join-Path $TempRoot "mock.stderr.log"
+$AuditLogDir = Join-Path $TempRoot "logs"
+$Migration1Stdout = Join-Path $TempRoot "migration-1.stdout.log"
+$Migration1Stderr = Join-Path $TempRoot "migration-1.stderr.log"
+$Migration2Stdout = Join-Path $TempRoot "migration-2.stdout.log"
+$Migration2Stderr = Join-Path $TempRoot "migration-2.stderr.log"
+$AppProcess = $null
+$MockProcess = $null
+$DatabaseCreated = $false
+$Sessions = New-Object System.Collections.ArrayList
+$RunSucceeded = $false
+
+function Write-Step {
+    param([string]$Message)
+    Write-Host "[QA] $Message"
+}
+
+function Assert-True {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) {
+        throw "assertion failed: $Message"
+    }
+}
+
+function Assert-Equal {
+    param($Expected, $Actual, [string]$Message)
+    if ($Expected -ne $Actual) {
+        throw "assertion failed: $Message (expected=$Expected, actual=$Actual)"
+    }
+}
+
+function Assert-Near {
+    param([double]$Expected, [double]$Actual, [string]$Message, [double]$Tolerance = 0.0000001)
+    if ([Math]::Abs($Expected - $Actual) -gt $Tolerance) {
+        throw "assertion failed: $Message (expected=$Expected, actual=$Actual)"
+    }
+}
+
+function Assert-Count {
+    param([int]$Expected, $Value, [string]$Message)
+    $Actual = @($Value).Count
+    if ($Expected -ne $Actual) {
+        throw "assertion failed: $Message (expected count=$Expected, actual count=$Actual)"
+    }
+}
+
+function Get-FreeLoopbackPort {
+    $Listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $Listener.Start()
+    try {
+        return ([Net.IPEndPoint]$Listener.LocalEndpoint).Port
+    }
+    finally {
+        $Listener.Stop()
+    }
+}
+
+function Invoke-PsqlScalar {
+    param([string]$ConnectionUrl, [string]$Sql)
+    $Output = & psql $ConnectionUrl -X -A -t -v ON_ERROR_STOP=1 -c $Sql
+    if ($LASTEXITCODE -ne 0) {
+        throw "psql failed with exit code $LASTEXITCODE"
+    }
+    return (($Output | Out-String).Trim())
+}
+
+function Invoke-PsqlCommand {
+    param([string]$ConnectionUrl, [string]$Sql)
+    & psql $ConnectionUrl -X -A -t -q -v ON_ERROR_STOP=1 -c $Sql
+    if ($LASTEXITCODE -ne 0) {
+        throw "psql failed with exit code $LASTEXITCODE"
+    }
+}
+
+function New-DatabaseUrl {
+    param([string]$AdminUrl, [string]$Name)
+    try {
+        $Builder = [UriBuilder]$AdminUrl
+    }
+    catch {
+        throw "PostgresAdminUrl must be a postgres:// or postgresql:// URL"
+    }
+    if ($Builder.Scheme -ne "postgres" -and $Builder.Scheme -ne "postgresql") {
+        throw "PostgresAdminUrl must use the postgres or postgresql scheme"
+    }
+    $Builder.Path = "/$Name"
+    return $Builder.Uri.AbsoluteUri
+}
+
+function Start-ConfiguredProcess {
+    param(
+        [string]$FilePath,
+        [hashtable]$Environment,
+        [string]$StdoutPath,
+		[string]$StderrPath,
+		[string[]]$ArgumentList = @()
+    )
+    $Previous = @{}
+    foreach ($Name in $Environment.Keys) {
+        $Previous[$Name] = [Environment]::GetEnvironmentVariable($Name, "Process")
+        [Environment]::SetEnvironmentVariable($Name, [string]$Environment[$Name], "Process")
+    }
+    try {
+		$Parameters = @{
+			FilePath = $FilePath
+			WorkingDirectory = $ProjectRoot
+			WindowStyle = "Hidden"
+			PassThru = $true
+			RedirectStandardOutput = $StdoutPath
+			RedirectStandardError = $StderrPath
+		}
+		if ($ArgumentList.Count -gt 0) {
+			$Parameters.ArgumentList = $ArgumentList
+		}
+		return Start-Process @Parameters
+    }
+    finally {
+        foreach ($Name in $Environment.Keys) {
+            [Environment]::SetEnvironmentVariable($Name, $Previous[$Name], "Process")
+        }
+    }
+}
+
+function New-HTTPClientSession {
+    Add-Type -AssemblyName System.Net.Http
+    $Cookies = [Net.CookieContainer]::new()
+    $Handler = [Net.Http.HttpClientHandler]::new()
+    $Handler.UseCookies = $true
+    $Handler.CookieContainer = $Cookies
+    $Client = [Net.Http.HttpClient]::new($Handler)
+    $Client.Timeout = [TimeSpan]::FromSeconds(70)
+    $Session = [PSCustomObject]@{
+        Client  = $Client
+        Handler = $Handler
+        Cookies = $Cookies
+    }
+    [void]$Sessions.Add($Session)
+    return $Session
+}
+
+function Invoke-HTTPJSON {
+    param(
+        [Parameter(Mandatory = $true)]$Session,
+        [Parameter(Mandatory = $true)][string]$Method,
+        [Parameter(Mandatory = $true)][string]$Url,
+        $Body = $null,
+        [hashtable]$Headers = @{},
+        [int[]]$ExpectedStatus = @(200)
+    )
+    $Request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method), [Uri]$Url)
+    try {
+        if ($null -ne $Body) {
+            $Encoded = $Body | ConvertTo-Json -Depth 20 -Compress
+            $Request.Content = [Net.Http.StringContent]::new($Encoded, [Text.Encoding]::UTF8, "application/json")
+        }
+        foreach ($Name in $Headers.Keys) {
+            if (-not $Request.Headers.TryAddWithoutValidation([string]$Name, [string]$Headers[$Name])) {
+                throw "could not add HTTP header $Name"
+            }
+        }
+        $Response = $Session.Client.SendAsync($Request).GetAwaiter().GetResult()
+        try {
+            $Status = [int]$Response.StatusCode
+            $Raw = $Response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            if ($ExpectedStatus -notcontains $Status) {
+                throw "HTTP $Method $Url returned $Status; expected $($ExpectedStatus -join ','); body=$Raw"
+            }
+            $JSON = $null
+            if (-not [string]::IsNullOrWhiteSpace($Raw)) {
+                try {
+                    $JSON = $Raw | ConvertFrom-Json
+                }
+                catch {
+                    throw "HTTP $Method $Url returned invalid JSON: $Raw"
+                }
+            }
+            return [PSCustomObject]@{ Status = $Status; JSON = $JSON; Raw = $Raw }
+        }
+        finally {
+            $Response.Dispose()
+        }
+    }
+    finally {
+        $Request.Dispose()
+    }
+}
+
+function Wait-HTTPReady {
+    param(
+        [string]$Url,
+        [Diagnostics.Process]$Process = $null,
+        [int]$TimeoutSeconds = 60
+    )
+    $Deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $Session = New-HTTPClientSession
+    while ([DateTime]::UtcNow -lt $Deadline) {
+        if ($null -ne $Process -and $Process.HasExited) {
+            throw "process $($Process.Id) exited before $Url became ready (exit code $($Process.ExitCode))"
+        }
+        try {
+            [void](Invoke-HTTPJSON -Session $Session -Method GET -Url $Url -ExpectedStatus @(200))
+            return
+        }
+        catch {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    throw "timed out waiting for $Url"
+}
+
+function Get-CSRFToken {
+    param($Session, [string]$BaseUrl)
+    $Cookie = $Session.Cookies.GetCookies([Uri]$BaseUrl)["s2am_csrf"]
+    if ($null -eq $Cookie -or [string]::IsNullOrWhiteSpace($Cookie.Value)) {
+        throw "authenticated session does not contain the s2am_csrf cookie"
+    }
+    return $Cookie.Value
+}
+
+function Invoke-AppAPI {
+    param(
+        [Parameter(Mandatory = $true)]$Session,
+        [Parameter(Mandatory = $true)][string]$Method,
+        [Parameter(Mandatory = $true)][string]$Path,
+        $Body = $null,
+        [int[]]$ExpectedStatus = @(200),
+        [hashtable]$AdditionalHeaders = @{},
+        [switch]$Unprotected
+    )
+    $Headers = @{}
+    foreach ($Name in $AdditionalHeaders.Keys) {
+        $Headers[$Name] = $AdditionalHeaders[$Name]
+    }
+    if (-not $Unprotected -and $Method -notin @("GET", "HEAD", "OPTIONS")) {
+        $Headers["X-CSRF-Token"] = Get-CSRFToken -Session $Session -BaseUrl $script:AppBaseUrl
+    }
+    return Invoke-HTTPJSON -Session $Session -Method $Method -Url "$script:AppBaseUrl/api/v1$Path" `
+        -Body $Body -Headers $Headers -ExpectedStatus $ExpectedStatus
+}
+
+function New-AccountSettings {
+    param([hashtable]$Overrides = @{})
+    $Settings = [ordered]@{
+        health_enabled            = $false
+        probe_interval_seconds    = 10
+        probe_timeout_seconds     = 3
+        failure_threshold         = 2
+        probe_model               = "test-model"
+        rate_sync_enabled         = $false
+        rate_sync_interval_seconds = 30
+        source_type               = "sub2api"
+        source_base_url           = ""
+        source_credential         = ""
+        clear_source_credential   = $false
+        source_user_id            = ""
+        source_group              = ""
+        recharge_ratio            = 1.0
+        priority_enabled          = $false
+        guard_enabled             = $false
+        guard_operator            = "gte"
+        guard_priority            = 999
+    }
+    foreach ($Name in $Overrides.Keys) {
+        if (-not $Settings.Contains($Name)) {
+            throw "unknown account setting override: $Name"
+        }
+        $Settings[$Name] = $Overrides[$Name]
+    }
+    return $Settings
+}
+
+function Get-AccountByRemoteID {
+    param($Accounts, [int64]$RemoteID)
+    $Matches = @($Accounts | Where-Object { [int64]$_.remote_id -eq $RemoteID })
+    Assert-Count 1 $Matches "remote account $RemoteID must exist exactly once"
+    return $Matches[0]
+}
+
+function Get-AppAccounts {
+    param($Session)
+    $Response = Invoke-AppAPI -Session $Session -Method GET -Path "/accounts"
+    return @($Response.JSON.data)
+}
+
+function Stop-QAProcess {
+    param([Diagnostics.Process]$Process)
+    if ($null -eq $Process) {
+        return
+    }
+    try {
+        if (-not $Process.HasExited) {
+            $Process.Kill()
+            [void]$Process.WaitForExit(5000)
+        }
+    }
+    catch {
+        Write-Warning "could not stop process $($Process.Id): $($_.Exception.Message)"
+    }
+    finally {
+        $Process.Dispose()
+    }
+}
+
+function Show-LogTail {
+    param([string]$Name, [string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        Write-Warning "$Name log tail:`n$((Get-Content -LiteralPath $Path -Tail 80) -join [Environment]::NewLine)"
+    }
+}
+
+try {
+    foreach ($Command in @("go", "psql")) {
+        if ($null -eq (Get-Command $Command -ErrorAction SilentlyContinue)) {
+            throw "required command is not available: $Command"
+        }
+    }
+
+    Write-Step "validating PostgreSQL administrative connection"
+    $AdminDatabase = Invoke-PsqlScalar -ConnectionUrl $PostgresAdminUrl -Sql "SELECT current_database()"
+    if ($AdminDatabase -notin @("postgres", "template1")) {
+        throw "refusing to use PostgreSQL admin URL for database '$AdminDatabase'; use postgres or template1"
+    }
+    $AppDatabaseUrl = New-DatabaseUrl -AdminUrl $PostgresAdminUrl -Name $DatabaseName
+
+    New-Item -ItemType Directory -Path $TempRoot | Out-Null
+    Invoke-PsqlCommand -ConnectionUrl $PostgresAdminUrl -Sql "CREATE DATABASE `"$DatabaseName`""
+    $DatabaseCreated = $true
+    Write-Step "created isolated database $DatabaseName"
+
+    Write-Step "building application and QA upstream fixture"
+    Push-Location $ProjectRoot
+    try {
+        & go build -trimpath -o $AppBinary ./cmd/s2am-go
+        if ($LASTEXITCODE -ne 0) { throw "application build failed" }
+        if ([string]::IsNullOrWhiteSpace($MockBaseUrl)) {
+            & go build -trimpath -o $MockBinary ./qa/fake-sub2api
+            if ($LASTEXITCODE -ne 0) { throw "mock upstream build failed" }
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+	Write-Step "checking concurrent database migration startup"
+	$MigrationEnvironment = @{
+		S2AM_DATABASE_URL = $AppDatabaseUrl
+		S2AM_MASTER_KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+		S2AM_AUTO_MIGRATE = "true"
+		S2AM_LOG_DIR = $AuditLogDir
+	}
+	$Migration1 = $null
+	$Migration2 = $null
+	try {
+		$Migration1 = Start-ConfiguredProcess -FilePath $AppBinary -Environment $MigrationEnvironment `
+			-StdoutPath $Migration1Stdout -StderrPath $Migration1Stderr -ArgumentList @("-migrate-only")
+		$Migration2 = Start-ConfiguredProcess -FilePath $AppBinary -Environment $MigrationEnvironment `
+			-StdoutPath $Migration2Stdout -StderrPath $Migration2Stderr -ArgumentList @("-migrate-only")
+		$Migration1.WaitForExit()
+		$Migration2.WaitForExit()
+		$Migration1Output = [IO.File]::ReadAllText($Migration1Stdout)
+		$Migration2Output = [IO.File]::ReadAllText($Migration2Stdout)
+		Assert-True ($Migration1Output -match 'migrations applied') "first concurrent migration process"
+		Assert-True ($Migration2Output -match 'migrations applied') "second concurrent migration process"
+		$AppliedMigrations = Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT count(*) FROM schema_migrations"
+		$ExpectedMigrations = @(Get-ChildItem -LiteralPath (Join-Path $ProjectRoot "internal/database/migrations") -File -Filter "*.sql").Count
+		Assert-Equal $ExpectedMigrations ([int]$AppliedMigrations) "all migrations must be applied exactly once"
+	}
+	finally {
+		Stop-QAProcess -Process $Migration1
+		Stop-QAProcess -Process $Migration2
+	}
+
+    $ControlSession = New-HTTPClientSession
+    if ([string]::IsNullOrWhiteSpace($MockBaseUrl)) {
+        $MockPort = Get-FreeLoopbackPort
+        $MockBaseUrl = "http://127.0.0.1:$MockPort"
+        $MockProcess = Start-ConfiguredProcess -FilePath $MockBinary `
+            -Environment @{ S2AM_FAKE_LISTEN_ADDR = "127.0.0.1:$MockPort" } `
+            -StdoutPath $MockStdout -StderrPath $MockStderr
+        Wait-HTTPReady -Url "$MockBaseUrl/healthz" -Process $MockProcess
+        Write-Step "started mock upstream at $MockBaseUrl"
+    }
+    else {
+        $MockUri = [Uri]$MockBaseUrl
+        $Loopback = $MockUri.Host -eq "localhost"
+        $ParsedAddress = $null
+        if ([Net.IPAddress]::TryParse($MockUri.Host, [ref]$ParsedAddress)) {
+            $Loopback = [Net.IPAddress]::IsLoopback($ParsedAddress)
+        }
+        if ($MockUri.Scheme -ne "http" -or -not $Loopback) {
+            throw "MockBaseUrl must be an HTTP loopback URL because the fixture exposes control endpoints"
+        }
+        $MockBaseUrl = $MockBaseUrl.TrimEnd("/")
+        Wait-HTTPReady -Url "$MockBaseUrl/healthz"
+        Write-Step "reusing mock upstream at $MockBaseUrl"
+    }
+    [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/reset")
+
+    $AppPort = Get-FreeLoopbackPort
+    $script:AppBaseUrl = "http://127.0.0.1:$AppPort"
+    $AppEnvironment = @{
+        S2AM_DATABASE_URL            = $AppDatabaseUrl
+        S2AM_LOG_DIR                 = $AuditLogDir
+        S2AM_LISTEN_ADDR             = "127.0.0.1:$AppPort"
+        S2AM_PUBLIC_URL              = $script:AppBaseUrl
+        S2AM_MASTER_KEY              = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+        S2AM_COOKIE_SECURE           = "false"
+        S2AM_AUTO_MIGRATE            = "true"
+        S2AM_WORKERS                 = "1"
+        S2AM_ALLOW_PRIVATE_UPSTREAMS = "true"
+    }
+    $AppProcess = Start-ConfiguredProcess -FilePath $AppBinary -Environment $AppEnvironment -StdoutPath $AppStdout -StderrPath $AppStderr
+    Wait-HTTPReady -Url "$script:AppBaseUrl/readyz" -Process $AppProcess -TimeoutSeconds 90
+    Write-Step "started isolated application at $script:AppBaseUrl"
+    $RetiredAuditTables = Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT (to_regclass('public.audit_events') IS NULL)::text || '|' || (to_regclass('public.audit_events_legacy') IS NULL)::text"
+    Assert-Equal "true|true" $RetiredAuditTables "PostgreSQL audit tables must be retired after startup migration"
+
+    $AdminSession = New-HTTPClientSession
+    $AdminEmail = "admin-$RunID@example.test"
+    $AdminPassword = "qa-admin-password-2026"
+    $Setup = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/setup" -Unprotected `
+        -Body @{ email = $AdminEmail; password = $AdminPassword } -ExpectedStatus @(201)
+    Assert-Equal "admin" $Setup.JSON.data.role "the first user must be an administrator"
+    [void](Get-CSRFToken -Session $AdminSession -BaseUrl $script:AppBaseUrl)
+
+    $SitePayload = @{
+        name                           = "QA fixture"
+        base_url                       = $MockBaseUrl
+        api_key                        = "test-admin-key"
+        enabled                        = $false
+        inventory_interval_seconds     = 300
+        priority_start                 = 1
+        priority_step                  = 10
+        reconcile_interval_seconds     = 60
+    }
+    $CreatedSite = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites" -Body $SitePayload -ExpectedStatus @(201)
+    $SiteID = [string]$CreatedSite.JSON.data.id
+    $MissingCSRF = Invoke-HTTPJSON -Session $AdminSession -Method POST -Url "$script:AppBaseUrl/api/v1/sites/$SiteID/sync" -ExpectedStatus @(403)
+    Assert-Equal "CSRF_INVALID" $MissingCSRF.JSON.error.code "unsafe requests without a CSRF token must be rejected"
+    Assert-Equal 2 ([int]$CreatedSite.JSON.data.account_count) "site creation must synchronize both fixture accounts"
+    $Accounts = Get-AppAccounts -Session $AdminSession
+    Assert-Count 2 $Accounts "administrator inventory"
+    $Account101 = Get-AccountByRemoteID $Accounts 101
+    $Account102 = Get-AccountByRemoteID $Accounts 102
+
+    Write-Step "checking legacy PostgreSQL audit export"
+    Stop-QAProcess -Process $AppProcess
+    $AppProcess = $null
+    $LegacyEventID = [Guid]::NewGuid().ToString()
+    $LegacyCreatedAt = "2026-07-01T02:03:04Z"
+    $LegacySQL = @"
+CREATE TABLE audit_events_legacy (
+  id uuid PRIMARY KEY,
+  owner_id uuid NOT NULL,
+  actor_user_id uuid,
+  site_id uuid,
+  account_id uuid,
+  action text NOT NULL,
+  outcome text NOT NULL,
+  detail jsonb NOT NULL,
+  created_at timestamptz NOT NULL
+);
+INSERT INTO audit_events_legacy(id,owner_id,actor_user_id,site_id,account_id,action,outcome,detail,created_at)
+VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$SiteID','$($Account101.id)','legacy.fixture','success',jsonb_build_object('migrated',true),'$LegacyCreatedAt');
+"@
+    Invoke-PsqlCommand -ConnectionUrl $AppDatabaseUrl -Sql $LegacySQL
+    $AppProcess = Start-ConfiguredProcess -FilePath $AppBinary -Environment $AppEnvironment -StdoutPath $AppStdout -StderrPath $AppStderr
+    Wait-HTTPReady -Url "$script:AppBaseUrl/readyz" -Process $AppProcess -TimeoutSeconds 90
+    $LegacyTableGone = Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT (to_regclass('public.audit_events_legacy') IS NULL)::text"
+    Assert-Equal "true" $LegacyTableGone "legacy audit table must be dropped only after export"
+    $LegacyEvents = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/events?page=1&page_size=200").JSON.data.items
+    $MigratedEvents = @($LegacyEvents | Where-Object { $_.id -eq $LegacyEventID })
+    Assert-Count 1 $MigratedEvents "legacy event export"
+    Assert-Equal "QA fixture" $MigratedEvents[0].site_name "legacy site name snapshot"
+    Assert-Equal "Claude primary" $MigratedEvents[0].account_name "legacy account name snapshot"
+    Assert-True ([bool]$MigratedEvents[0].detail.migrated) "legacy event detail"
+    Assert-Equal $LegacyCreatedAt ([DateTime]::Parse($MigratedEvents[0].created_at).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")) "legacy event timestamp"
+
+    Write-Step "checking failure pause and success restore"
+    $HealthSettings = New-AccountSettings @{ health_enabled = $true; failure_threshold = 2 }
+    [void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $HealthSettings)
+    [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{
+        probe_success = $false
+        probe_failure = @{
+            type = "test_complete"
+            status = "failed"
+            success = $false
+            error = @{
+                status = 403
+                code = "INSUFFICIENT_BALANCE"
+                message = "Insufficient account balance"
+            }
+        }
+    })
+    $FirstFailure = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+    Assert-True (-not [bool]$FirstFailure.JSON.data.result.success) "first probe must fail"
+    Assert-True (-not [bool]$FirstFailure.JSON.data.result.paused) "first failure must not pause before threshold"
+    Assert-Equal "BALANCE" $FirstFailure.JSON.data.result.failure_reason "probe result balance classification"
+    Assert-Equal 403 ([int]$FirstFailure.JSON.data.result.http_status) "probe result HTTP status"
+    Assert-Equal "BALANCE" $FirstFailure.JSON.data.account.last_failure_reason "account balance classification"
+    Assert-Equal 403 ([int]$FirstFailure.JSON.data.account.last_failure_http_status) "account failure HTTP status"
+    $SecondFailure = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+    Assert-True ([bool]$SecondFailure.JSON.data.result.paused) "second consecutive failure must pause scheduling"
+    Assert-True (-not [bool]$SecondFailure.JSON.data.account.schedulable) "paused account must be unschedulable"
+    Assert-True ([bool]$SecondFailure.JSON.data.account.managed_hold) "pause must be marked as a managed hold"
+    Assert-Equal "paused" $SecondFailure.JSON.data.account.health_state "paused health state"
+    [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true })
+    $Recovered = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+    Assert-True ([bool]$Recovered.JSON.data.result.success) "recovery probe must succeed"
+    Assert-True ([bool]$Recovered.JSON.data.result.restored) "successful recovery must restore scheduling"
+    Assert-True ([bool]$Recovered.JSON.data.account.schedulable) "recovered account must be schedulable"
+    Assert-True (-not [bool]$Recovered.JSON.data.account.managed_hold) "managed hold must clear after recovery"
+    Assert-Equal "healthy" $Recovered.JSON.data.account.health_state "recovered health state"
+    $RecoveredReason = $Recovered.JSON.data.account.PSObject.Properties["last_failure_reason"]
+    $RecoveredHTTPStatus = $Recovered.JSON.data.account.PSObject.Properties["last_failure_http_status"]
+    Assert-True ($null -eq $RecoveredReason -or $null -eq $RecoveredReason.Value) "successful probe must clear the failure classification"
+    Assert-True ($null -eq $RecoveredHTTPStatus -or $null -eq $RecoveredHTTPStatus.Value) "successful probe must clear the failure HTTP status"
+
+    Write-Step "checking Sub2API and NewAPI rate synchronization"
+    $Sub2Settings = New-AccountSettings @{
+        health_enabled = $true
+        rate_sync_enabled = $true
+        recharge_ratio = 1.5
+    }
+    [void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $Sub2Settings)
+    [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ billing_rate = 0.75 })
+    $Sub2Rate = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/rate-sync"
+    Assert-Near 0.75 ([double]$Sub2Rate.JSON.data.result.source_rate) "Sub2API source rate"
+    Assert-Near 0.5 ([double]$Sub2Rate.JSON.data.result.effective_rate) "Sub2API recharge conversion"
+    Assert-Near 0.5 ([double]$Sub2Rate.JSON.data.account.rate_multiplier) "Sub2API rate write-back"
+
+    $DirectGroups = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account102.id)/source-groups" -Body @{
+        source_base_url = "$MockBaseUrl/newapi-direct"
+        source_credential = "test-newapi-key"
+        source_user_id = "7"
+    }
+    $DirectItems = @($DirectGroups.JSON.data)
+    Assert-Count 1 $DirectItems "root-level NewAPI groups response"
+    Assert-Equal "direct" $DirectItems[0].group "root-level NewAPI group name"
+    Assert-Near 0.4 ([double]$DirectItems[0].rate) "root-level NewAPI group ratio"
+
+    $MissingGroupSettings = New-AccountSettings @{
+        rate_sync_enabled = $true
+        source_type = "newapi"
+        source_base_url = "$MockBaseUrl/newapi"
+        source_credential = "test-newapi-key"
+        source_user_id = "7"
+        source_group = ""
+        recharge_ratio = 1.1
+    }
+    $MissingGroup = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account102.id)/settings" `
+        -Body $MissingGroupSettings -ExpectedStatus @(400)
+    Assert-Equal "NEWAPI_GROUP_REQUIRED" $MissingGroup.JSON.error.code "NewAPI group must be explicit"
+
+    $NewAPISettings = New-AccountSettings @{
+        rate_sync_enabled = $true
+        source_type = "newapi"
+        source_base_url = "$MockBaseUrl/newapi"
+        source_credential = "test-newapi-key"
+        source_user_id = "7"
+        source_group = "codex-Plus"
+        recharge_ratio = 1.1
+    }
+    [void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account102.id)/settings" -Body $NewAPISettings)
+    $NewAPIRate = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account102.id)/rate-sync"
+    Assert-Near 0.055 ([double]$NewAPIRate.JSON.data.result.source_rate) "NewAPI source rate"
+    Assert-Near 0.05 ([double]$NewAPIRate.JSON.data.result.effective_rate) "NewAPI recharge conversion"
+    Assert-Near 0.05 ([double]$NewAPIRate.JSON.data.account.rate_multiplier) "NewAPI rate write-back"
+
+    Write-Step "checking global rate ordering and group-rate protection"
+    $Sub2PrioritySettings = New-AccountSettings @{
+        health_enabled = $true
+        rate_sync_enabled = $true
+        recharge_ratio = 1.5
+        priority_enabled = $true
+    }
+    [void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $Sub2PrioritySettings)
+    $NewAPIPrioritySettings = New-AccountSettings @{
+        rate_sync_enabled = $true
+        source_type = "newapi"
+        source_base_url = "$MockBaseUrl/newapi"
+        source_credential = ""
+        source_user_id = "7"
+        source_group = "codex-Plus"
+        recharge_ratio = 1.1
+        priority_enabled = $true
+    }
+    [void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account102.id)/settings" -Body $NewAPIPrioritySettings)
+    $Reconcile = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/reconcile"
+    Assert-Equal 2 ([int]$Reconcile.JSON.data.evaluated) "reconcile evaluation count"
+    $Accounts = Get-AppAccounts -Session $AdminSession
+    $Account101 = Get-AccountByRemoteID $Accounts 101
+    $Account102 = Get-AccountByRemoteID $Accounts 102
+    Assert-Equal 1 ([int]$Account102.priority) "lower multiplier must receive higher global priority"
+    Assert-Equal 11 ([int]$Account101.priority) "higher multiplier must receive the next priority rank"
+
+    [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ billing_rate = 1.5 })
+    [void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/rate-sync")
+    $GuardSettings = New-AccountSettings @{
+        health_enabled = $true
+        rate_sync_enabled = $true
+        recharge_ratio = 1.5
+        priority_enabled = $true
+        guard_enabled = $true
+        guard_operator = "gte"
+        guard_priority = 999
+    }
+    [void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $GuardSettings)
+    [void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/reconcile")
+    $Account101 = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 101
+    Assert-Near 1.0 ([double]$Account101.rate_multiplier) "guard fixture account rate"
+    Assert-Near 1.0 ([double]$Account101.groups[0].rate_multiplier) "guard fixture group rate"
+    Assert-True ([bool]$Account101.guard_holding) "equal group ratio must activate gte guard"
+    Assert-Equal 999 ([int]$Account101.priority) "guard must raise the priority number to configured value"
+
+    Write-Step "checking account platform/group filters and managed group rates"
+    $FilterOptions = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/accounts/filter-options").JSON.data
+    Assert-Count 2 $FilterOptions.platforms "tenant platform filter options"
+	Assert-True (@($FilterOptions.platforms) -contains "openai") "platform filter options must normalize case and surrounding whitespace"
+    Assert-Count 1 $FilterOptions.groups "tenant group filter options"
+    $AnthropicAccounts = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/accounts?platform=anthropic").JSON.data
+    Assert-Count 1 $AnthropicAccounts "platform account filter"
+    Assert-Equal 101 ([int]$AnthropicAccounts[0].remote_id) "platform account filter result"
+	$OpenAIAccounts = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/accounts?platform=openai").JSON.data
+	Assert-Count 1 $OpenAIAccounts "normalized platform account filter"
+	Assert-Equal 102 ([int]$OpenAIAccounts[0].remote_id) "normalized platform account filter result"
+    $GroupID = [string]$FilterOptions.groups[0].id
+    $GroupedAccounts = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/accounts?group_id=$GroupID").JSON.data
+    Assert-Count 2 $GroupedAccounts "group account filter"
+
+    $ManagedGroups = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/groups").JSON.data
+    Assert-Count 1 $ManagedGroups "managed group inventory"
+    Assert-Equal $GroupID ([string]$ManagedGroups[0].id) "managed group local ID"
+    Assert-Equal 2 ([int]$ManagedGroups[0].member_count) "managed group member count"
+    $SavedGroup = (Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/groups/$GroupID/config" -Body @{
+        enabled = $true
+        mode = "average"
+        offset = 0.1
+        expression = $null
+        bindings = @([string]$Account101.id, [string]$Account102.id)
+        apply = $true
+    }).JSON.data
+    Assert-Count 2 $SavedGroup.bindings "managed group source bindings"
+    Assert-Near 0.625 ([double]$SavedGroup.rate_multiplier) "managed group average and offset"
+    Assert-Near 0.625 ([double]$SavedGroup.rule.last_calculated_rate) "managed group calculated rate"
+	$GroupStats = (Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/control/stats").JSON
+	Assert-Equal 1 ([int]$GroupStats.group_updates) "initial managed group apply must update the upstream once"
+	$NoOpGroupApply = (Invoke-AppAPI -Session $AdminSession -Method POST -Path "/groups/$GroupID/apply").JSON.data
+	Assert-Near 0.625 ([double]$NoOpGroupApply.rate_multiplier) "no-op managed group apply result"
+	$GroupStats = (Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/control/stats").JSON
+	Assert-Equal 1 ([int]$GroupStats.group_updates) "unchanged managed group rate must not be written upstream again"
+
+    [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ billing_rate = 1.8 })
+    [void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/rate-sync")
+    $TrackedGroup = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/groups/$GroupID/").JSON.data
+    Assert-Near 0.725 ([double]$TrackedGroup.rate_multiplier) "source account rate change must update bound group"
+
+    Write-Step "checking file-backed event pagination and name snapshots"
+    $TwoEvents = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/events?page=1&page_size=2"
+    Assert-Equal 1 ([int]$TwoEvents.JSON.data.page) "event page number"
+    Assert-Equal 2 ([int]$TwoEvents.JSON.data.page_size) "event page size"
+    Assert-Count 2 $TwoEvents.JSON.data.items "event page items"
+    Assert-True ([int]$TwoEvents.JSON.data.total -gt 2) "event page must report total records"
+    Assert-True ([bool]$TwoEvents.JSON.data.has_next) "first event page must report a next page"
+    Assert-True (-not [bool]$TwoEvents.JSON.data.has_previous) "first event page must not report a previous page"
+    Assert-True ($null -eq $TwoEvents.JSON.data.items[0].PSObject.Properties["owner_id"]) "event API must not expose owner IDs"
+    $SecondEventPage = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/events?page=2&page_size=2"
+    Assert-True ([bool]$SecondEventPage.JSON.data.has_previous) "second event page must report a previous page"
+    $InvalidEventPage = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/events?page=0&page_size=2" -ExpectedStatus @(400)
+    Assert-Equal "INVALID_PAGE" $InvalidEventPage.JSON.error.code "invalid event page validation"
+    $InvalidEventPageSize = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/events?page=1&page_size=201" -ExpectedStatus @(400)
+    Assert-Equal "INVALID_PAGE_SIZE" $InvalidEventPageSize.JSON.error.code "invalid event page-size validation"
+    $LegacyLimit = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/events?limit=8"
+    Assert-Equal 8 ([int]$LegacyLimit.JSON.data.page_size) "legacy limit query alias"
+
+    $RenamedSitePayload = $SitePayload.Clone()
+    $RenamedSitePayload.name = "QA fixture renamed"
+    $RenamedSitePayload.api_key = ""
+    [void](Invoke-AppAPI -Session $AdminSession -Method PATCH -Path "/sites/$SiteID/" -Body $RenamedSitePayload)
+    $AllAdminEvents = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/events?page=1&page_size=200").JSON.data
+    $AccountSnapshotEvents = @($AllAdminEvents.items | Where-Object {
+        $null -ne $_.PSObject.Properties["account_id"] -and $_.account_id -eq $Account101.id -and $_.site_name -eq "QA fixture"
+    })
+    Assert-True ($AccountSnapshotEvents.Count -gt 0) "events written before a site rename must retain the original site name"
+    Assert-Equal "Claude primary" $AccountSnapshotEvents[0].account_name "account name snapshot"
+
+    Write-Step "checking tenant isolation and per-owner site uniqueness"
+    $UserEmail = "user-$RunID@example.test"
+    $UserPassword = "qa-user-password-2026"
+    $CreatedUser = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/users" -ExpectedStatus @(201) -Body @{
+        email = $UserEmail
+        password = $UserPassword
+        role = "user"
+    }
+    Assert-Equal "user" $CreatedUser.JSON.data.role "created tenant role"
+    $UserSession = New-HTTPClientSession
+    $UserLogin = Invoke-AppAPI -Session $UserSession -Method POST -Path "/auth/login" -Unprotected -Body @{
+        email = $UserEmail
+        password = $UserPassword
+    }
+    Assert-Equal ([string]$CreatedUser.JSON.data.id) ([string]$UserLogin.JSON.data.id) "tenant login identity"
+    Assert-Count 0 (Invoke-AppAPI -Session $UserSession -Method GET -Path "/sites").JSON.data "new tenant site isolation"
+    Assert-Count 0 (Invoke-AppAPI -Session $UserSession -Method GET -Path "/accounts").JSON.data "new tenant account isolation"
+    $CrossSite = Invoke-AppAPI -Session $UserSession -Method POST -Path "/sites/$SiteID/sync" -ExpectedStatus @(404)
+    Assert-Equal "NOT_FOUND" $CrossSite.JSON.error.code "cross-tenant site operation must look absent"
+    $CrossAccount = Invoke-AppAPI -Session $UserSession -Method POST -Path "/accounts/$($Account101.id)/probe" -ExpectedStatus @(404)
+    Assert-Equal "NOT_FOUND" $CrossAccount.JSON.error.code "cross-tenant account operation must look absent"
+
+    $TenantSitePayload = $SitePayload.Clone()
+    $TenantSitePayload.name = "Tenant QA fixture"
+    $TenantSite = Invoke-AppAPI -Session $UserSession -Method POST -Path "/sites" -Body $TenantSitePayload -ExpectedStatus @(201)
+    Assert-True ([string]$TenantSite.JSON.data.id -ne $SiteID) "different owners must receive distinct site records"
+    Assert-Count 1 (Invoke-AppAPI -Session $UserSession -Method GET -Path "/sites").JSON.data "tenant-owned site list"
+    Assert-Count 2 (Invoke-AppAPI -Session $UserSession -Method GET -Path "/accounts").JSON.data "tenant-owned account inventory"
+	$TenantAccounts = @(Invoke-AppAPI -Session $UserSession -Method GET -Path "/accounts").JSON.data
+	$TenantGroups = @(Invoke-AppAPI -Session $UserSession -Method GET -Path "/groups").JSON.data
+	Assert-Count 1 $TenantGroups "tenant-owned group inventory"
+	Assert-True ([string]$TenantGroups[0].id -ne $GroupID) "tenant group ID must differ from administrator group ID"
+	$TenantFilterOptions = (Invoke-AppAPI -Session $UserSession -Method GET -Path "/accounts/filter-options").JSON.data
+	Assert-Count 1 $TenantFilterOptions.groups "tenant group filter options"
+	Assert-Equal ([string]$TenantGroups[0].id) ([string]$TenantFilterOptions.groups[0].id) "tenant filter must only expose its own group"
+	Assert-Count 0 (Invoke-AppAPI -Session $UserSession -Method GET -Path "/accounts?group_id=$GroupID").JSON.data "cross-tenant group filter must return no accounts"
+	$CrossGroupRead = Invoke-AppAPI -Session $UserSession -Method GET -Path "/groups/$GroupID/" -ExpectedStatus @(404)
+	Assert-Equal "NOT_FOUND" $CrossGroupRead.JSON.error.code "cross-tenant group read must look absent"
+	$CrossGroupApply = Invoke-AppAPI -Session $UserSession -Method POST -Path "/groups/$GroupID/apply" -ExpectedStatus @(404)
+	Assert-Equal "NOT_FOUND" $CrossGroupApply.JSON.error.code "cross-tenant group apply must look absent"
+	$CrossGroupBinding = Invoke-AppAPI -Session $UserSession -Method PUT -Path "/groups/$($TenantGroups[0].id)/config" -ExpectedStatus @(400) -Body @{
+		enabled = $true
+		mode = "first"
+		offset = 0
+		expression = $null
+		bindings = @([string]$Account101.id)
+		apply = $false
+	}
+	Assert-Equal "INVALID_RATE_SOURCE" $CrossGroupBinding.JSON.error.code "cross-tenant source binding must be rejected"
+    Assert-Count 1 (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/sites").JSON.data "administrator site list must exclude tenant site"
+    Assert-Count 2 (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/accounts").JSON.data "administrator accounts must exclude tenant inventory"
+    $AdminEventPage = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/events?page=1&page_size=200").JSON.data
+    $UserEventPage = (Invoke-AppAPI -Session $UserSession -Method GET -Path "/events?page=1&page_size=200").JSON.data
+    Assert-Count 0 @($AdminEventPage.items | Where-Object { $null -ne $_.PSObject.Properties["site_id"] -and $_.site_id -eq $TenantSite.JSON.data.id }) "administrator event isolation"
+    Assert-Count 0 @($UserEventPage.items | Where-Object { $null -ne $_.PSObject.Properties["site_id"] -and $_.site_id -eq $SiteID }) "tenant event isolation"
+    Assert-True ([int]$UserEventPage.total -gt 0) "tenant must see its own activity events"
+
+    $AuditFiles = @(Get-ChildItem -LiteralPath $AuditLogDir -File -Filter "audit-*.jsonl")
+    Assert-True ($AuditFiles.Count -gt 0) "daily audit JSONL file must exist"
+    $DiskEvents = @($AuditFiles | Get-Content | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_ | ConvertFrom-Json })
+    Assert-True (@($DiskEvents | Where-Object { $_.owner_id -eq $Setup.JSON.data.id }).Count -gt 0) "administrator owner ID must be stored in JSONL"
+    Assert-True (@($DiskEvents | Where-Object { $_.owner_id -eq $CreatedUser.JSON.data.id }).Count -gt 0) "tenant owner ID must be stored in JSONL"
+
+    Write-Step "checking password-change session revocation"
+    $NewUserPassword = "qa-user-password-updated-2026"
+    [void](Invoke-AppAPI -Session $AdminSession -Method PATCH -Path "/users/$($CreatedUser.JSON.data.id)" -Body @{
+        password = $NewUserPassword
+    })
+    $RevokedSession = Invoke-AppAPI -Session $UserSession -Method GET -Path "/auth/me" -ExpectedStatus @(401)
+    Assert-Equal "SESSION_EXPIRED" $RevokedSession.JSON.error.code "password changes must revoke existing sessions"
+    $UserSession = New-HTTPClientSession
+    $Relogin = Invoke-AppAPI -Session $UserSession -Method POST -Path "/auth/login" -Unprotected -Body @{
+        email = $UserEmail
+        password = $NewUserPassword
+    }
+    Assert-Equal ([string]$CreatedUser.JSON.data.id) ([string]$Relogin.JSON.data.id) "updated password login"
+
+    Write-Step "checking login failure throttling"
+    $LoginSession = New-HTTPClientSession
+    foreach ($Attempt in 1..5) {
+        $Failure = Invoke-AppAPI -Session $LoginSession -Method POST -Path "/auth/login" -Unprotected -ExpectedStatus @(401) -Body @{
+            email = $UserEmail
+            password = "definitely-the-wrong-password"
+        } -AdditionalHeaders @{ "X-Forwarded-For" = "198.51.100.$Attempt" }
+        Assert-Equal "INVALID_CREDENTIALS" $Failure.JSON.error.code "login failure $Attempt"
+    }
+    $Blocked = Invoke-AppAPI -Session $LoginSession -Method POST -Path "/auth/login" -Unprotected -ExpectedStatus @(429) -Body @{
+        email = $UserEmail
+        password = "definitely-the-wrong-password"
+    } -AdditionalHeaders @{ "X-Forwarded-For" = "198.51.100.99" }
+    Assert-Equal "LOGIN_RATE_LIMITED" $Blocked.JSON.error.code "sixth login request must be rate limited"
+
+    Write-Step "checking concurrent administrator mutation authorization"
+    $RaceAdmin1Email = "race-admin-1-$RunID@example.test"
+    $RaceAdmin2Email = "race-admin-2-$RunID@example.test"
+    $RaceAdminPassword = "qa-race-admin-password-2026"
+    $RaceAdmin1 = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/users" -Body @{
+        email = $RaceAdmin1Email
+        password = $RaceAdminPassword
+        role = "admin"
+    } -ExpectedStatus @(201)
+    $RaceAdmin2 = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/users" -Body @{
+        email = $RaceAdmin2Email
+        password = $RaceAdminPassword
+        role = "admin"
+    } -ExpectedStatus @(201)
+    $RaceSession1 = New-HTTPClientSession
+    $RaceSession2 = New-HTTPClientSession
+    [void](Invoke-AppAPI -Session $RaceSession1 -Method POST -Path "/auth/login" -Unprotected -Body @{
+        email = $RaceAdmin1Email
+        password = $RaceAdminPassword
+    })
+    [void](Invoke-AppAPI -Session $RaceSession2 -Method POST -Path "/auth/login" -Unprotected -Body @{
+        email = $RaceAdmin2Email
+        password = $RaceAdminPassword
+    })
+    $DeleteRequest1 = [Net.Http.HttpRequestMessage]::new(
+        [Net.Http.HttpMethod]::Delete,
+        [Uri]"$script:AppBaseUrl/api/v1/users/$($RaceAdmin2.JSON.data.id)"
+    )
+    $DeleteRequest2 = [Net.Http.HttpRequestMessage]::new(
+        [Net.Http.HttpMethod]::Delete,
+        [Uri]"$script:AppBaseUrl/api/v1/users/$($RaceAdmin1.JSON.data.id)"
+    )
+    [void]$DeleteRequest1.Headers.TryAddWithoutValidation("X-CSRF-Token", (Get-CSRFToken -Session $RaceSession1 -BaseUrl $script:AppBaseUrl))
+    [void]$DeleteRequest2.Headers.TryAddWithoutValidation("X-CSRF-Token", (Get-CSRFToken -Session $RaceSession2 -BaseUrl $script:AppBaseUrl))
+    try {
+        $DeleteTask1 = $RaceSession1.Client.SendAsync($DeleteRequest1)
+        $DeleteTask2 = $RaceSession2.Client.SendAsync($DeleteRequest2)
+        $DeleteResponse1 = $DeleteTask1.GetAwaiter().GetResult()
+        $DeleteResponse2 = $DeleteTask2.GetAwaiter().GetResult()
+        try {
+            $DeleteStatuses = @([int]$DeleteResponse1.StatusCode, [int]$DeleteResponse2.StatusCode)
+            Assert-Count 1 @($DeleteStatuses | Where-Object { $_ -eq 204 }) "only one concurrent mutual deletion may succeed"
+            Assert-Count 1 @($DeleteStatuses | Where-Object { $_ -eq 401 -or $_ -eq 403 }) "the deleted administrator's in-flight request must be rejected"
+        }
+        finally {
+            $DeleteResponse1.Dispose()
+            $DeleteResponse2.Dispose()
+        }
+    }
+    finally {
+        $DeleteRequest1.Dispose()
+        $DeleteRequest2.Dispose()
+    }
+    $UsersAfterRace = @((Invoke-AppAPI -Session $AdminSession -Method GET -Path "/users").JSON.data)
+    foreach ($RaceUser in @($UsersAfterRace | Where-Object { $_.email -in @($RaceAdmin1Email, $RaceAdmin2Email) })) {
+        [void](Invoke-AppAPI -Session $AdminSession -Method DELETE -Path "/users/$($RaceUser.id)" -ExpectedStatus @(204))
+    }
+
+    [void](Invoke-AppAPI -Session $AdminSession -Method DELETE -Path "/users/$($CreatedUser.JSON.data.id)" -ExpectedStatus @(204))
+    Assert-Count 1 (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/users").JSON.data "tenant deletion must cascade without violating tenant constraints"
+
+    $RunSucceeded = $true
+    Write-Host "[QA] PASS: all API acceptance checks completed"
+}
+catch {
+    $Failure = $_
+    Write-Host "[QA] FAIL: $($Failure.Exception.Message)" -ForegroundColor Red
+    Show-LogTail -Name "application stdout" -Path $AppStdout
+    Show-LogTail -Name "application stderr" -Path $AppStderr
+    Show-LogTail -Name "mock stdout" -Path $MockStdout
+    Show-LogTail -Name "mock stderr" -Path $MockStderr
+	Show-LogTail -Name "migration 1 stderr" -Path $Migration1Stderr
+	Show-LogTail -Name "migration 2 stderr" -Path $Migration2Stderr
+	Show-LogTail -Name "migration 1 stdout" -Path $Migration1Stdout
+	Show-LogTail -Name "migration 2 stdout" -Path $Migration2Stdout
+    throw $Failure
+}
+finally {
+    Stop-QAProcess -Process $AppProcess
+    Stop-QAProcess -Process $MockProcess
+    foreach ($Session in $Sessions) {
+        try { $Session.Client.Dispose() } catch { }
+        try { $Session.Handler.Dispose() } catch { }
+    }
+    if ($DatabaseCreated) {
+        try {
+            Invoke-PsqlCommand -ConnectionUrl $PostgresAdminUrl -Sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='$DatabaseName' AND pid<>pg_backend_pid()"
+            Invoke-PsqlCommand -ConnectionUrl $PostgresAdminUrl -Sql "DROP DATABASE `"$DatabaseName`""
+            Write-Step "dropped isolated database $DatabaseName"
+        }
+        catch {
+            Write-Warning "could not drop isolated database $DatabaseName`: $($_.Exception.Message)"
+        }
+    }
+    if (Test-Path -LiteralPath $TempRoot) {
+        try { Remove-Item -LiteralPath $TempRoot -Recurse -Force } catch { Write-Warning "could not remove $TempRoot" }
+    }
+    if (-not $RunSucceeded) {
+        Write-Host "[QA] cleanup completed after failure"
+    }
+}

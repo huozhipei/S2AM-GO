@@ -1,0 +1,284 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func newSub2TestClient(t *testing.T, handler http.HandlerFunc, urlSuffix string) (*Sub2Client, *httptest.Server) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	client, err := NewSub2Client(server.URL+urlSuffix, " admin-key ", server.Client())
+	if err != nil {
+		server.Close()
+		t.Fatalf("NewSub2Client: %v", err)
+	}
+	return client, server
+}
+
+func writeSub2Envelope(t *testing.T, w http.ResponseWriter, data any) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "success", "data": data}); err != nil {
+		t.Fatalf("encode response: %v", err)
+	}
+}
+
+func TestSub2ClientNormalizesAdminEndpointAndHeaders(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/admin/groups/all" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if r.Header.Get("x-api-key") != "admin-key" {
+			t.Errorf("x-api-key = %q", r.Header.Get("x-api-key"))
+		}
+		writeSub2Envelope(t, w, []map[string]any{{"id": 4, "name": "default", "rate_multiplier": 1.25}})
+	}, "/api/v1/admin/")
+	defer server.Close()
+
+	groups, err := client.ListGroups(context.Background())
+	if err != nil {
+		t.Fatalf("ListGroups: %v", err)
+	}
+	if len(groups) != 1 || groups[0].ID != 4 || groups[0].RateMultiplier == nil || *groups[0].RateMultiplier != 1.25 {
+		t.Fatalf("groups = %#v", groups)
+	}
+}
+
+func TestSub2ClientListAccountsFollowsReportedTotal(t *testing.T) {
+	var mu sync.Mutex
+	pages := make([]int, 0, 2)
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		mu.Lock()
+		pages = append(pages, page)
+		mu.Unlock()
+		if r.URL.Query().Get("page_size") != "200" || r.URL.Query().Get("include_scheduler_score") != "false" {
+			t.Errorf("query = %s", r.URL.RawQuery)
+		}
+		items := []map[string]any{}
+		if page == 1 {
+			// Simulate an older/forked server that clamps the requested page size.
+			items = []map[string]any{{"id": 1, "name": "one"}, {"id": 2, "name": "two"}}
+		} else if page == 2 {
+			items = []map[string]any{{"id": 3, "name": "three"}}
+		}
+		writeSub2Envelope(t, w, map[string]any{"items": items, "total": 3, "page": page, "page_size": 2})
+	}, "")
+	defer server.Close()
+
+	accounts, err := client.ListAccounts(context.Background())
+	if err != nil {
+		t.Fatalf("ListAccounts: %v", err)
+	}
+	if len(accounts) != 3 || accounts[2].ID != 3 {
+		t.Fatalf("accounts = %#v", accounts)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fmt.Sprint(pages) != "[1 2]" {
+		t.Fatalf("pages = %v", pages)
+	}
+}
+
+func TestSub2ClientRejectsMalformedList(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSub2Envelope(t, w, map[string]any{"unexpected": true})
+	}, "")
+	defer server.Close()
+	if _, err := client.ListGroups(context.Background()); err == nil || !strings.Contains(err.Error(), "unexpected upstream list") {
+		t.Fatalf("ListGroups error = %v", err)
+	}
+}
+
+func TestSub2ClientRejectsNullList(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("null"))
+	}, "")
+	defer server.Close()
+	if _, err := client.ListGroups(context.Background()); err == nil {
+		t.Fatal("null list unexpectedly succeeded")
+	}
+}
+
+func TestSub2ClientSupportsLegacyDirectJSON(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/admin/groups/all":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "name": "legacy"}})
+		case "/api/v1/admin/system/version":
+			_ = json.NewEncoder(w).Encode("0.1.2")
+		default:
+			http.NotFound(w, r)
+		}
+	}, "")
+	defer server.Close()
+	groups, err := client.ListGroups(context.Background())
+	if err != nil || len(groups) != 1 || groups[0].Name != "legacy" {
+		t.Fatalf("ListGroups = %#v, %v", groups, err)
+	}
+	if version := client.Version(context.Background()); version != "0.1.2" {
+		t.Fatalf("Version = %q", version)
+	}
+}
+
+func TestSub2ClientUpdateAccountContract(t *testing.T) {
+	priority := 999
+	rate := 0.75
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/api/v1/admin/accounts/42" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		var body AccountUpdate
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		if body.Priority == nil || *body.Priority != priority || body.RateMultiplier == nil || *body.RateMultiplier != rate {
+			t.Errorf("body = %#v", body)
+		}
+		writeSub2Envelope(t, w, map[string]any{"id": 42, "priority": priority, "rate_multiplier": rate, "schedulable": true})
+	}, "")
+	defer server.Close()
+
+	account, err := client.UpdateAccount(context.Background(), 42, AccountUpdate{Priority: &priority, RateMultiplier: &rate})
+	if err != nil {
+		t.Fatalf("UpdateAccount: %v", err)
+	}
+	if account.Priority != priority || account.RateMultiplier == nil || *account.RateMultiplier != rate {
+		t.Fatalf("account = %#v", account)
+	}
+}
+
+func TestSub2ClientRejectsInvalidUpdatesBeforeRequest(t *testing.T) {
+	client, server := newSub2TestClient(t, func(http.ResponseWriter, *http.Request) {
+		t.Fatal("unexpected request")
+	}, "")
+	defer server.Close()
+	if _, err := client.UpdateAccount(context.Background(), 1, AccountUpdate{}); err == nil {
+		t.Fatal("empty update unexpectedly succeeded")
+	}
+	invalid := math.Inf(1)
+	if _, err := client.UpdateAccount(context.Background(), 1, AccountUpdate{RateMultiplier: &invalid}); err == nil {
+		t.Fatal("infinite rate unexpectedly succeeded")
+	}
+}
+
+func TestSub2ClientRejectsMismatchedAccountResponse(t *testing.T) {
+	priority := 1
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSub2Envelope(t, w, map[string]any{"id": 2, "priority": priority})
+	}, "")
+	defer server.Close()
+	if _, err := client.UpdateAccount(context.Background(), 1, AccountUpdate{Priority: &priority}); err == nil || !strings.Contains(err.Error(), "mismatched account ID") {
+		t.Fatalf("UpdateAccount error = %v", err)
+	}
+}
+
+func TestSub2ClientParsesRealAccountTestSSE(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/admin/accounts/7/test" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		if body["model_id"] != "gpt-5.4" {
+			t.Errorf("model_id = %q", body["model_id"])
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"test_start\",\"model\":\"gpt-5.4\"}\n\n" +
+			"data: {\"type\":\"content\",\"text\":\"ok\"}\n\n" +
+			"data: {\"type\":\"test_complete\",\"success\":true}\n\n"))
+	}, "")
+	defer server.Close()
+
+	result, err := client.TestAccount(context.Background(), 7, " gpt-5.4 ")
+	if err != nil {
+		t.Fatalf("TestAccount: %v", err)
+	}
+	if !result.Success || result.Model != "gpt-5.4" {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestSub2ClientTreatsEnvelopeFailureAsError(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 422, "message": "model unavailable"})
+	}, "")
+	defer server.Close()
+	if _, err := client.TestAccount(context.Background(), 7, "gpt-test"); err == nil || !strings.Contains(err.Error(), "model unavailable") {
+		t.Fatalf("TestAccount error = %v", err)
+	}
+}
+
+func TestSub2ClientProbeBillingRealEnvelope(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/admin/accounts/9/upstream-billing-probe" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		writeSub2Envelope(t, w, map[string]any{
+			"account_id": 9,
+			"snapshot": map[string]any{
+				"status": "ok",
+				"data":   map[string]any{"effective_rate_multiplier": 0.625},
+			},
+		})
+	}, "")
+	defer server.Close()
+
+	result, err := client.ProbeBilling(context.Background(), 9)
+	if err != nil {
+		t.Fatalf("ProbeBilling: %v", err)
+	}
+	if result.Status != "ok" || result.EffectiveRateMultiplier != 0.625 || result.Endpoint != "/accounts/9/upstream-billing-probe" {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestSub2ClientProbeBillingRequiresEffectiveRate(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSub2Envelope(t, w, map[string]any{"snapshot": map[string]any{"status": "ok", "data": map[string]any{}}})
+	}, "")
+	defer server.Close()
+	if _, err := client.ProbeBilling(context.Background(), 9); err == nil || !strings.Contains(err.Error(), "effective_rate_multiplier") {
+		t.Fatalf("ProbeBilling error = %v", err)
+	}
+}
+
+func TestSub2ClientProbeBillingRejectsMismatchedAccount(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSub2Envelope(t, w, map[string]any{
+			"account_id": 10,
+			"snapshot":   map[string]any{"status": "ok", "data": map[string]any{"effective_rate_multiplier": 1}},
+		})
+	}, "")
+	defer server.Close()
+	if _, err := client.ProbeBilling(context.Background(), 9); err == nil || !strings.Contains(err.Error(), "mismatched account ID") {
+		t.Fatalf("ProbeBilling error = %v", err)
+	}
+}
+
+func TestSub2HTTPErrorPreservesStatusWithoutLeakingBodyInErrorString(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "secret upstream detail", http.StatusUnauthorized)
+	}, "")
+	defer server.Close()
+	_, err := client.ListGroups(context.Background())
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Status != http.StatusUnauthorized {
+		t.Fatalf("error = %#v", err)
+	}
+	if strings.Contains(err.Error(), "secret upstream detail") || httpErr.Detail != "secret upstream detail" {
+		t.Fatalf("unexpected error detail behavior: %q / %q", err.Error(), httpErr.Detail)
+	}
+}

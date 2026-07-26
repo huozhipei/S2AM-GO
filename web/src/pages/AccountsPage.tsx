@@ -1,0 +1,571 @@
+import {
+  ArrowDownUp,
+  CircleAlert,
+  Database,
+  Gauge,
+  Layers3,
+  HeartPulse,
+  ListFilter,
+  Pencil,
+  Play,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { api, errorMessage, json } from "../api";
+import { formatDate, formatRate, settingsFromAccount } from "../lib";
+import type { Account, AccountSettingsInput, FailureReason, HealthState, ProbeModel, Site, SourceGroup } from "../types";
+import {
+  Badge,
+  Button,
+  Combobox,
+  EmptyState,
+  ErrorState,
+  Field,
+  IconButton,
+  Input,
+  Modal,
+  PageHeader,
+  PageLoader,
+  SelectMenu,
+  Switch,
+  cx,
+  useToast,
+} from "../components/ui";
+
+type ToggleKey = "health_enabled" | "rate_sync_enabled" | "priority_enabled" | "guard_enabled";
+
+interface ProbeResponse {
+  result: { success: boolean; message: string; latency_ms: number; failure_reason?: FailureReason; http_status?: number; paused: boolean; restored: boolean };
+  account: Account;
+}
+
+interface RateSyncResponse {
+  result: { source_rate: number; effective_rate: number; endpoint: string };
+  account: Account;
+}
+
+interface AccountFilterOptions {
+  platforms: string[];
+  groups: Array<{ id: string; name: string; site_id: string; site_name: string }>;
+}
+
+export function AccountsPage() {
+  const [accounts, setAccounts] = useState<Account[] | null>(null);
+  const [sites, setSites] = useState<Site[]>([]);
+  const [error, setError] = useState("");
+  const [search, setSearch] = useState("");
+  const [siteID, setSiteID] = useState("");
+  const [state, setState] = useState("all");
+  const [platform, setPlatform] = useState("");
+  const [groupID, setGroupID] = useState("");
+  const [filterOptions, setFilterOptions] = useState<AccountFilterOptions>({ platforms: [], groups: [] });
+  const [editing, setEditing] = useState<Account | null>(null);
+  const [busy, setBusy] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const { toast } = useToast();
+
+  const query = useMemo(() => {
+    const params = new URLSearchParams();
+    if (search.trim()) params.set("search", search.trim());
+    if (siteID) params.set("site_id", siteID);
+    if (state !== "all") params.set("state", state);
+    if (platform) params.set("platform", platform);
+    if (groupID) params.set("group_id", groupID);
+    const value = params.toString();
+    return value ? `?${value}` : "";
+  }, [groupID, platform, search, siteID, state]);
+
+  const loadAccounts = useCallback(async (quiet = false) => {
+    setError("");
+    setRefreshing(quiet);
+    try {
+      setAccounts(await api<Account[]>(`/accounts${query}`));
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setRefreshing(false);
+    }
+  }, [query]);
+
+  useEffect(() => {
+    void Promise.all([api<Site[]>("/sites"), api<AccountFilterOptions>("/accounts/filter-options")])
+      .then(([siteItems, options]) => { setSites(siteItems); setFilterOptions(options); })
+      .catch((cause) => setError(errorMessage(cause)));
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void loadAccounts(), search ? 280 : 0);
+    return () => window.clearTimeout(timer);
+  }, [loadAccounts, search]);
+
+  function replaceAccount(updated: Account) {
+    setAccounts((current) => current?.map((item) => item.id === updated.id ? updated : item) ?? null);
+    setEditing((current) => current?.id === updated.id ? updated : current);
+  }
+
+  async function quickToggle(account: Account, key: ToggleKey, value: boolean) {
+    setBusy(`${account.id}:${key}`);
+    try {
+      const updated = await api<Account>(`/accounts/${account.id}/settings`, {
+        method: "PUT",
+        ...json({ ...settingsFromAccount(account), [key]: value }),
+      });
+      replaceAccount(updated);
+      toast(`${toggleLabel(key)}已${value ? "启用" : "停用"}`, "success");
+    } catch (cause) {
+      toast(errorMessage(cause), "error");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function runAccountAction(account: Account, action: "probe" | "rate-sync") {
+    setBusy(`${account.id}:${action}`);
+    try {
+      if (action === "probe") {
+        const response = await api<ProbeResponse>(`/accounts/${account.id}/probe`, { method: "POST" });
+        replaceAccount(response.account);
+        const result = response.result;
+        if (result.success) {
+          toast(`测活成功 · ${result.latency_ms} ms${result.restored ? " · 已恢复调度" : ""}`, "success");
+        } else {
+          toast(`测活失败${result.paused ? " · 已暂停调度" : ""}：${result.message || "上游未通过检测"}`, "error");
+        }
+      } else {
+        const response = await api<RateSyncResponse>(`/accounts/${account.id}/rate-sync`, { method: "POST" });
+        replaceAccount(response.account);
+        toast(`倍率已写回：${formatRate(response.result.effective_rate)}（源站 ${formatRate(response.result.source_rate)}）`, "success");
+      }
+    } catch (cause) {
+      toast(errorMessage(cause), "error");
+      await loadAccounts(true);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  if (!accounts && !error) return <PageLoader />;
+  if (!accounts) return <ErrorState message={error} retry={() => void loadAccounts()} />;
+
+  const filtersActive = Boolean(search || siteID || state !== "all" || platform || groupID);
+
+  return (
+    <div className="page accounts-page">
+      <PageHeader
+        eyebrow="Automation"
+        title="账号"
+        description="每项自动化策略均可按账号独立启用"
+        actions={
+          <IconButton label="刷新账号" onClick={() => void loadAccounts(true)} disabled={refreshing}>
+            <RefreshCw size={17} className={refreshing ? "spin" : undefined} />
+          </IconButton>
+        }
+      />
+
+      <div className="filter-bar">
+        <div className="search-box">
+          <Search size={16} />
+          <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索账号、平台或远程 ID" aria-label="搜索账号" />
+          {search ? <IconButton label="清空搜索" onClick={() => setSearch("")}><X size={15} /></IconButton> : null}
+        </div>
+        <SelectMenu
+          className="select-control-filter"
+          label="站点"
+          icon={<Database size={15} />}
+          value={siteID}
+          onChange={setSiteID}
+          options={[{ value: "", label: "全部站点" }, ...sites.map((site) => ({ value: site.id, label: site.name }))]}
+        />
+        <SelectMenu
+          className="select-control-filter"
+          label="测活状态"
+          icon={<ListFilter size={15} />}
+          value={state}
+          onChange={setState}
+          options={[
+            { value: "all", label: "全部状态" },
+            { value: "healthy", label: "健康" },
+            { value: "failing", label: "异常" },
+            { value: "paused", label: "已暂停" },
+            { value: "unknown", label: "未检测" },
+          ]}
+        />
+        <SelectMenu
+          className="select-control-filter"
+          label="平台"
+          icon={<Gauge size={15} />}
+          value={platform}
+          onChange={setPlatform}
+          options={[{ value: "", label: "全部平台" }, ...filterOptions.platforms.map((item) => ({ value: item, label: item }))]}
+        />
+        <SelectMenu
+          className="select-control-filter"
+          label="分组"
+          icon={<Layers3 size={15} />}
+          value={groupID}
+          onChange={setGroupID}
+          options={[
+            { value: "", label: "全部分组" },
+            ...filterOptions.groups.map((group) => ({ value: group.id, label: group.name, description: group.site_name })),
+          ]}
+        />
+        <span className="result-count">{accounts.length} 个账号</span>
+      </div>
+
+      {error ? <div className="inline-alert"><CircleAlert size={16} /><span>{error}</span></div> : null}
+
+      {accounts.length === 0 ? (
+        <section className="panel">
+          <EmptyState
+            title={filtersActive ? "没有匹配的账号" : sites.length ? "暂无账号库存" : "请先添加站点"}
+            description={filtersActive ? "调整搜索条件或清除筛选后重试。" : sites.length ? "在站点页执行一次库存同步。" : "账号会在站点同步后显示。"}
+            action={filtersActive ? <Button onClick={() => { setSearch(""); setSiteID(""); setState("all"); setPlatform(""); setGroupID(""); }}>清除筛选</Button> : undefined}
+            icon={<Database size={21} />}
+          />
+        </section>
+      ) : (
+        <div className="account-table" role="table" aria-label="账号列表">
+          <div className="account-table-head" role="row">
+            <span>账号</span><span>探测</span><span>倍率</span><span>优先级</span><span>自动化</span><span className="sr-only">操作</span>
+          </div>
+          {accounts.map((account) => (
+            <article className={cx("account-row", account.last_failure_reason === "BALANCE" && "account-row-balance")} role="row" key={account.id}>
+              <div className="account-identity" role="cell">
+                <div className="account-name-line">
+                  <strong title={account.name}>{account.name}</strong>
+                  {!account.schedulable ? <Badge tone="warning">调度关闭</Badge> : null}
+                </div>
+                <span>{account.site_name} · {account.platform || account.account_type || "未知平台"} · #{account.remote_id}</span>
+                {account.groups.length ? <div className="account-groups">{account.groups.slice(0, 2).map((group) => <Badge key={group.id}>{group.name}</Badge>)}{account.groups.length > 2 ? <Badge>+{account.groups.length - 2}</Badge> : null}</div> : null}
+              </div>
+              <div className="account-health" role="cell">
+                <HealthBadge state={account.health_state} />
+                <small>{account.last_probe_latency_ms != null ? `${account.last_probe_latency_ms} ms` : formatDate(account.last_probe_at)}</small>
+                {account.consecutive_failures > 0 ? <small className="danger-text">连续失败 {account.consecutive_failures} 次</small> : null}
+                {account.last_failure_reason ? <small className="danger-text">{failureReasonLabel(account.last_failure_reason)}{account.last_failure_http_status ? ` · HTTP ${account.last_failure_http_status}` : ""}</small> : null}
+              </div>
+              <div className="account-rate" role="cell">
+                <strong>{formatRate(account.rate_multiplier)}</strong>
+                <span>{account.source_type === "newapi" ? "NewAPI" : "Sub2API"}{account.source_rate_multiplier != null ? ` · 源 ${formatRate(account.source_rate_multiplier)}` : ""}</span>
+              </div>
+              <div className="account-priority" role="cell">
+                <strong>{account.priority}</strong>
+                {account.guard_holding ? <Badge tone="warning">保护中</Badge> : <span>{account.priority_enabled ? "自动排序" : "固定"}</span>}
+              </div>
+              <div className="automation-switches" role="cell">
+                <AutomationToggle icon={<HeartPulse size={15} />} label="测活" checked={account.health_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "health_enabled", value)} />
+                <AutomationToggle icon={<RefreshCw size={15} />} label="倍率同步" checked={account.rate_sync_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "rate_sync_enabled", value)} />
+                <AutomationToggle icon={<ArrowDownUp size={15} />} label="全局排序" checked={account.priority_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "priority_enabled", value)} />
+                <AutomationToggle icon={<ShieldCheck size={15} />} label="分组保护" checked={account.guard_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "guard_enabled", value)} />
+              </div>
+              <div className="account-actions" role="cell">
+                <IconButton label="立即测活" onClick={() => void runAccountAction(account, "probe")} disabled={Boolean(busy)}>
+                  <Play size={16} className={busy === `${account.id}:probe` ? "spin" : undefined} />
+                </IconButton>
+                <IconButton label="立即同步倍率" onClick={() => void runAccountAction(account, "rate-sync")} disabled={Boolean(busy)}>
+                  <Gauge size={16} className={busy === `${account.id}:rate-sync` ? "spin" : undefined} />
+                </IconButton>
+                <IconButton label="账号设置" onClick={() => setEditing(account)}><Pencil size={16} /></IconButton>
+              </div>
+              {account.last_error ? <div className="account-error"><CircleAlert size={14} /><span title={account.last_error}>{account.last_error}</span></div> : null}
+            </article>
+          ))}
+        </div>
+      )}
+
+      <AccountSettingsModal
+        account={editing}
+        onClose={() => setEditing(null)}
+        onSaved={(updated) => { replaceAccount(updated); setEditing(null); }}
+      />
+    </div>
+  );
+}
+
+function AutomationToggle({ icon, label, checked, disabled, onChange }: { icon: React.ReactNode; label: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
+  return (
+    <div className={cx("automation-toggle", checked && "automation-toggle-on")} title={label}>
+      <span>{icon}<span>{label}</span></span>
+      <Switch checked={checked} onChange={onChange} label={label} disabled={disabled} />
+    </div>
+  );
+}
+
+function HealthBadge({ state }: { state: HealthState }) {
+  const values: Record<HealthState, { label: string; tone: "neutral" | "success" | "warning" | "danger" }> = {
+    healthy: { label: "健康", tone: "success" },
+    failing: { label: "异常", tone: "danger" },
+    paused: { label: "已暂停", tone: "warning" },
+    unknown: { label: "未检测", tone: "neutral" },
+  };
+  const current = values[state] ?? values.unknown;
+  return <Badge tone={current.tone}>{current.label}</Badge>;
+}
+
+function failureReasonLabel(reason: FailureReason): string {
+  return {
+    AUTH: "认证异常",
+    BALANCE: "余额不足",
+    RATE_LIMIT: "请求限流",
+    UPSTREAM: "上游异常",
+    TIMEOUT: "探测超时",
+    CONFIGURATION: "配置异常",
+    UNKNOWN: "未知异常",
+  }[reason];
+}
+
+function toggleLabel(key: ToggleKey): string {
+  return { health_enabled: "账号测活", rate_sync_enabled: "倍率同步", priority_enabled: "全局排序", guard_enabled: "分组保护" }[key];
+}
+
+interface AccountSettingsModalProps {
+  account: Account | null;
+  onClose: () => void;
+  onSaved: (account: Account) => void;
+}
+
+function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModalProps) {
+  const [values, setValues] = useState<AccountSettingsInput | null>(null);
+  const [credential, setCredential] = useState("");
+  const [clearCredential, setClearCredential] = useState(false);
+  const [groups, setGroups] = useState<SourceGroup[]>([]);
+	const [models, setModels] = useState<ProbeModel[]>([]);
+  const [loadingGroups, setLoadingGroups] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const { toast } = useToast();
+
+  useEffect(() => {
+    setValues(account ? settingsFromAccount(account) : null);
+    setCredential("");
+    setClearCredential(false);
+    setGroups([]);
+  }, [account]);
+
+	useEffect(() => {
+		let active = true;
+		setModels([]);
+		if (account) {
+			void api<ProbeModel[]>(`/accounts/${account.id}/models`)
+				.then((result) => { if (active) setModels(result); })
+				.catch(() => undefined);
+		}
+		return () => { active = false; };
+	}, [account]);
+
+  function update<K extends keyof AccountSettingsInput>(key: K, value: AccountSettingsInput[K]) {
+    setValues((current) => current ? { ...current, [key]: value } : current);
+  }
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!account || !values) return;
+    if (values.rate_sync_enabled && values.source_type === "newapi") {
+      if (!values.source_base_url || !values.source_group) {
+        toast("开启 NewAPI 倍率同步前，请填写源站地址并拉取、绑定分组", "error");
+        return;
+      }
+      if ((!account.source_credential_set && !credential.trim()) || clearCredential) {
+        toast("开启 NewAPI 倍率同步前，请填写并保留源站凭据", "error");
+        return;
+      }
+    }
+    setSaving(true);
+    try {
+      const updated = await api<Account>(`/accounts/${account.id}/settings`, {
+        method: "PUT",
+        ...json({ ...values, source_credential: credential, clear_source_credential: clearCredential }),
+      });
+      onSaved(updated);
+      toast("账号自动化设置已保存", "success");
+    } catch (cause) {
+      toast(errorMessage(cause), "error");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function loadGroups() {
+    if (!account || !values) return;
+    if (!values.source_base_url) {
+      toast("请先填写 NewAPI 地址", "error");
+      return;
+    }
+    setLoadingGroups(true);
+    try {
+      const sourceChanged = values.source_base_url !== (account.source_base_url ?? "") || values.source_user_id !== (account.source_user_id ?? null);
+      let result: SourceGroup[];
+      if (credential.trim()) {
+        result = await api<SourceGroup[]>(`/accounts/${account.id}/source-groups`, {
+          method: "POST",
+          ...json({
+            source_base_url: values.source_base_url,
+            source_credential: credential,
+            source_user_id: values.source_user_id ?? "",
+          }),
+        });
+      } else if (account.source_credential_set && !sourceChanged) {
+        result = await api<SourceGroup[]>(`/accounts/${account.id}/source-groups`);
+      } else {
+        toast("预览新地址或用户 ID 时，需要重新填写访问凭据", "error");
+        return;
+      }
+      setGroups(result);
+      if (!result.some((group) => group.group === values.source_group)) update("source_group", null);
+      toast(`读取到 ${result.length} 个源站分组`, "success");
+    } catch (cause) {
+      toast(errorMessage(cause), "error");
+    } finally {
+      setLoadingGroups(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={Boolean(account && values)}
+      title="账号自动化"
+      description={account ? `${account.name} · ${account.site_name} · #${account.remote_id}` : undefined}
+      onClose={() => !saving && onClose()}
+      width="lg"
+      footer={
+        <>
+          <Button onClick={onClose} disabled={saving}>取消</Button>
+          <Button variant="primary" type="submit" form="account-settings-form" loading={saving}>保存设置</Button>
+        </>
+      }
+    >
+      {account && values ? (
+        <form id="account-settings-form" className="settings-form" onSubmit={save}>
+          <AutomationSection
+            icon={<HeartPulse size={17} />}
+            title="账号测活"
+            meta={values.health_enabled ? `每 ${values.probe_interval_seconds} 秒` : "已停用"}
+            checked={values.health_enabled}
+            onChange={(checked) => update("health_enabled", checked)}
+          >
+            <div className="form-grid four">
+              <Field label="探测间隔" hint="10 至 86400 秒"><NumberInput value={values.probe_interval_seconds} min={10} max={86400} onChange={(value) => update("probe_interval_seconds", value)} /></Field>
+              <Field label="超时时间" hint="3 至 600 秒"><NumberInput value={values.probe_timeout_seconds} min={3} max={600} onChange={(value) => update("probe_timeout_seconds", value)} /></Field>
+              <Field label="失败阈值" hint="达到后暂停调度"><NumberInput value={values.failure_threshold} min={1} max={100} onChange={(value) => update("failure_threshold", value)} /></Field>
+              <Field label="探测模型" hint="留空使用上游默认">
+				<Combobox
+				  value={values.probe_model ?? ""}
+				  onChange={(model) => update("probe_model", model || null)}
+				  options={models.map((model) => ({ value: model.id, label: model.display_name || model.id, description: model.display_name ? model.id : model.type }))}
+				  label="探测模型"
+				  placeholder="gpt-4.1-mini"
+				  maxLength={200}
+				/>
+			  </Field>
+            </div>
+          </AutomationSection>
+
+          <AutomationSection
+            icon={<RefreshCw size={17} />}
+            title="倍率同步"
+            meta={values.rate_sync_enabled ? `每 ${values.rate_sync_interval_seconds} 秒` : "已停用"}
+            checked={values.rate_sync_enabled}
+            onChange={(checked) => update("rate_sync_enabled", checked)}
+          >
+            <div className="form-grid two">
+              <Field label="倍率源类型">
+                <div className="segmented" role="group" aria-label="倍率源类型">
+                  <button type="button" className={values.source_type === "sub2api" ? "active" : ""} onClick={() => update("source_type", "sub2api")}>Sub2API</button>
+                  <button type="button" className={values.source_type === "newapi" ? "active" : ""} onClick={() => update("source_type", "newapi")}>NewAPI</button>
+                </div>
+              </Field>
+              <Field label="同步间隔" hint="30 秒至 7 天"><NumberInput value={values.rate_sync_interval_seconds} min={30} max={604800} onChange={(value) => update("rate_sync_interval_seconds", value)} /></Field>
+            </div>
+            {values.source_type === "newapi" ? (
+              <div className="newapi-fields">
+                <div className="form-grid two">
+                  <Field label="NewAPI 地址" required><Input type="url" value={values.source_base_url ?? ""} placeholder="https://api.example.com" onChange={(event) => update("source_base_url", event.target.value || null)} /></Field>
+                  <Field label="用户 ID" hint="可选，用于 New-Api-User 请求头"><Input value={values.source_user_id ?? ""} onChange={(event) => update("source_user_id", event.target.value || null)} placeholder="123" /></Field>
+                  <Field label="访问凭据" hint={account.source_credential_set ? "已保存；预览新地址时请重新填写" : "支持 Token、Bearer 或 Cookie"} required={!account.source_credential_set}>
+                    <Input type="password" value={credential} onChange={(event) => setCredential(event.target.value)} placeholder={account.source_credential_set ? "保持不变" : "输入访问凭据"} autoComplete="new-password" disabled={clearCredential} />
+                  </Field>
+                  <Field label="充值换算倍率" hint="本站倍率 = 源站倍率 / 此值"><NumberInput value={values.recharge_ratio} min={0.000001} max={1_000_000} step="any" onChange={(value) => update("recharge_ratio", value)} /></Field>
+                </div>
+                {account.source_credential_set ? (
+                  <div className="setting-inline subtle-setting"><span>清除已保存的源站凭据</span><Switch checked={clearCredential} onChange={setClearCredential} label="清除源站凭据" /></div>
+                ) : null}
+                <div className="source-group-row">
+                  <Field label="源站分组" hint="绑定 /api/user/self/groups data 中的实际键">
+                    <SelectMenu
+                      value={values.source_group ?? ""}
+                      onChange={(selectedGroup) => update("source_group", selectedGroup || null)}
+                      label="NewAPI 源站分组"
+                      placeholder={groups.length ? "请选择分组" : "请先拉取分组"}
+                      options={[
+                        { value: "", label: groups.length ? "请选择分组" : "请先拉取分组" },
+                        ...(values.source_group && !groups.some((group) => group.group === values.source_group)
+                          ? [{ value: values.source_group, label: values.source_group, description: "当前绑定" }]
+                          : []),
+                        ...groups.map((group) => ({
+                          value: group.group,
+                          label: group.group,
+                          description: `${group.description ? `${group.description} · ` : ""}${formatRate(group.rate)}`,
+                        })),
+                      ]}
+                    />
+                  </Field>
+                  <Button size="sm" onClick={() => void loadGroups()} loading={loadingGroups} disabled={clearCredential}><RefreshCw size={14} />拉取分组</Button>
+                </div>
+              </div>
+            ) : (
+              <div className="source-summary"><Gauge size={16} /><span>通过本站 Sub2API 的账号账单探测接口解析实际倍率</span></div>
+            )}
+          </AutomationSection>
+
+          <AutomationSection
+            icon={<ArrowDownUp size={17} />}
+            title="全局优先级排序"
+            meta={values.priority_enabled ? `当前优先级 ${account.priority}` : "保持固定优先级"}
+            checked={values.priority_enabled}
+            onChange={(checked) => update("priority_enabled", checked)}
+          >
+            <div className="source-summary"><SlidersHorizontal size={16} /><span>按本站账号倍率升序参与所属站点的全局排序</span></div>
+          </AutomationSection>
+
+          <AutomationSection
+            icon={<ShieldCheck size={17} />}
+            title="分组倍率保护"
+            meta={account.guard_holding ? "保护生效中" : values.guard_enabled ? `目标优先级 ${values.guard_priority}` : "已停用"}
+            checked={values.guard_enabled}
+            onChange={(checked) => update("guard_enabled", checked)}
+          >
+            <div className="form-grid two">
+              <Field label="触发条件">
+                <div className="segmented" role="group" aria-label="分组倍率保护触发条件">
+                  <button type="button" className={values.guard_operator === "gt" ? "active" : ""} onClick={() => update("guard_operator", "gt")}>账号倍率 &gt; 分组倍率</button>
+                  <button type="button" className={values.guard_operator === "gte" ? "active" : ""} onClick={() => update("guard_operator", "gte")}>账号倍率 ≥ 分组倍率</button>
+                </div>
+              </Field>
+              <Field label="保护优先级" hint="0 至 1000000"><NumberInput value={values.guard_priority} min={0} max={1_000_000} onChange={(value) => update("guard_priority", value)} /></Field>
+            </div>
+          </AutomationSection>
+        </form>
+      ) : null}
+    </Modal>
+  );
+}
+
+function AutomationSection({ icon, title, meta, checked, onChange, children }: { icon: React.ReactNode; title: string; meta: string; checked: boolean; onChange: (checked: boolean) => void; children: React.ReactNode }) {
+  return (
+    <section className={cx("automation-section", !checked && "automation-section-off")}>
+      <header>
+        <span className="automation-section-icon">{icon}</span>
+        <div><h3>{title}</h3><span>{meta}</span></div>
+        <Switch checked={checked} onChange={onChange} label={title} />
+      </header>
+      <div className="automation-section-body">{children}</div>
+    </section>
+  );
+}
+
+function NumberInput({ value, onChange, min, max, step }: { value: number; onChange: (value: number) => void; min: number; max: number; step?: string }) {
+  return <Input type="number" value={value} min={min} max={max} step={step} onChange={(event) => onChange(Number(event.target.value))} />;
+}
