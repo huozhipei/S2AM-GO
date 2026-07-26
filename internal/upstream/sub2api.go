@@ -11,12 +11,17 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	listTotalUnknown = -1
-	listTotalDirect  = -2
+	listTotalUnknown          = -1
+	listTotalDirect           = -2
+	maxObservedSourceURLBytes = 2048
+	accountExportBatchSize    = 100
+	accountExportConcurrency  = 4
+	accountExportTimeout      = 10 * time.Second
 )
 
 type Sub2Client struct {
@@ -40,16 +45,84 @@ type Sub2AccountGroup struct {
 }
 
 type Sub2Account struct {
-	ID             int64              `json:"id"`
-	Name           string             `json:"name"`
-	Platform       string             `json:"platform"`
-	Type           string             `json:"type"`
-	Status         any                `json:"status"`
-	Schedulable    bool               `json:"schedulable"`
-	Priority       int                `json:"priority"`
-	RateMultiplier *float64           `json:"rate_multiplier"`
-	UpdatedAt      *time.Time         `json:"updated_at"`
-	AccountGroups  []Sub2AccountGroup `json:"account_groups"`
+	ID                         int64              `json:"id"`
+	Name                       string             `json:"name"`
+	Platform                   string             `json:"platform"`
+	Type                       string             `json:"type"`
+	Status                     any                `json:"status"`
+	Schedulable                bool               `json:"schedulable"`
+	Priority                   int                `json:"priority"`
+	RateMultiplier             *float64           `json:"rate_multiplier"`
+	UpdatedAt                  *time.Time         `json:"updated_at"`
+	AccountGroups              []Sub2AccountGroup `json:"account_groups"`
+	SourceCredentialsPresent   bool               `json:"-"`
+	ObservedSourceBaseURLKnown bool               `json:"-"`
+	ObservedSourceBaseURL      *string            `json:"-"`
+	SourceTypeHint             string             `json:"-"`
+}
+
+func (a *Sub2Account) UnmarshalJSON(data []byte) error {
+	type accountAlias Sub2Account
+	var payload struct {
+		*accountAlias
+		Credentials json.RawMessage `json:"credentials"`
+		Extra       json.RawMessage `json:"extra"`
+	}
+	payload.accountAlias = (*accountAlias)(a)
+	a.SourceCredentialsPresent = false
+	a.ObservedSourceBaseURLKnown = false
+	a.ObservedSourceBaseURL = nil
+	a.SourceTypeHint = ""
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	a.SourceTypeHint = inferSourceTypeHint(a.Platform, a.Type, payload.Credentials, payload.Extra)
+	if payload.Credentials == nil {
+		return nil
+	}
+	a.SourceCredentialsPresent = true
+	a.ObservedSourceBaseURLKnown, a.ObservedSourceBaseURL = observeSourceBaseURL(payload.Credentials)
+	return nil
+}
+
+func observeSourceBaseURL(credentials json.RawMessage) (bool, *string) {
+	trimmed := bytes.TrimSpace(credentials)
+	if len(trimmed) == 0 {
+		return false, nil
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return true, nil
+	}
+	var payload struct {
+		BaseURL      json.RawMessage `json:"base_url"`
+		BaseURLCamel json.RawMessage `json:"baseUrl"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return false, nil
+	}
+	rawURL := payload.BaseURL
+	if rawURL == nil {
+		rawURL = payload.BaseURLCamel
+	}
+	if rawURL == nil || bytes.Equal(bytes.TrimSpace(rawURL), []byte("null")) {
+		return true, nil
+	}
+	var value string
+	if err := json.Unmarshal(rawURL, &value); err != nil {
+		return false, nil
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return true, nil
+	}
+	if len(value) > maxObservedSourceURLBytes {
+		return false, nil
+	}
+	normalized, err := NormalizeBaseURL(value)
+	if err != nil || len(normalized) > maxObservedSourceURLBytes {
+		return false, nil
+	}
+	return true, &normalized
 }
 
 type AccountUpdate struct {
@@ -272,22 +345,230 @@ func (c *Sub2Client) ListAccounts(ctx context.Context) ([]Sub2Account, error) {
 		}
 		all = append(all, items...)
 		if total == listTotalDirect {
-			return all, nil
+			return c.fillMissingAccountSourceURLs(ctx, all), nil
 		}
 		if total >= 0 && len(all) >= total {
-			return all, nil
+			return c.fillMissingAccountSourceURLs(ctx, all), nil
 		}
 		if len(items) == 0 {
 			if total > len(all) {
 				return nil, fmt.Errorf("Sub2API account pagination stalled after %d of %d accounts", len(all), total)
 			}
-			return all, nil
+			return c.fillMissingAccountSourceURLs(ctx, all), nil
 		}
 		if total == listTotalUnknown && len(items) < pageSize {
-			return all, nil
+			return c.fillMissingAccountSourceURLs(ctx, all), nil
 		}
 	}
 	return nil, errors.New("Sub2API account pagination exceeded 10000 pages")
+}
+
+func (c *Sub2Client) fillMissingAccountSourceURLs(ctx context.Context, accounts []Sub2Account) []Sub2Account {
+	indexes := make(map[int64]int, len(accounts))
+	missing := make([]int64, 0)
+	for index := range accounts {
+		indexes[accounts[index].ID] = index
+		if !accounts[index].SourceCredentialsPresent {
+			missing = append(missing, accounts[index].ID)
+		}
+	}
+	if len(missing) == 0 {
+		return accounts
+	}
+	apply := func(observations map[int64]sourceURLObservation) {
+		for accountID, observation := range observations {
+			index, ok := indexes[accountID]
+			if !ok || !observation.Known {
+				continue
+			}
+			accounts[index].SourceCredentialsPresent = true
+			accounts[index].ObservedSourceBaseURLKnown = true
+			accounts[index].ObservedSourceBaseURL = observation.URL
+		}
+	}
+	exportBatch := func(batch []int64) (map[int64]sourceURLObservation, error) {
+		batchCtx, cancel := context.WithTimeout(ctx, accountExportTimeout)
+		defer cancel()
+		return c.exportAccountSourceURLs(batchCtx, batch)
+	}
+
+	firstEnd := min(accountExportBatchSize, len(missing))
+	first, err := exportBatch(missing[:firstEnd])
+	if err == nil {
+		apply(first)
+	} else if accountExportUnavailable(err) {
+		return accounts
+	}
+	if firstEnd == len(missing) || ctx.Err() != nil {
+		return accounts
+	}
+
+	type exportBatchRange struct{ start, end int }
+	batchCount := (len(missing) - firstEnd + accountExportBatchSize - 1) / accountExportBatchSize
+	jobs := make(chan exportBatchRange, batchCount)
+	results := make(chan map[int64]sourceURLObservation, batchCount)
+	for start := firstEnd; start < len(missing); start += accountExportBatchSize {
+		jobs <- exportBatchRange{start: start, end: min(start+accountExportBatchSize, len(missing))}
+	}
+	close(jobs)
+
+	workerCount := min(accountExportConcurrency, batchCount)
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer workers.Done()
+			for batch := range jobs {
+				observations, batchErr := exportBatch(missing[batch.start:batch.end])
+				if batchErr == nil {
+					results <- observations
+				}
+			}
+		}()
+	}
+	workers.Wait()
+	close(results)
+	for observations := range results {
+		apply(observations)
+	}
+	return accounts
+}
+
+func accountExportUnavailable(err error) bool {
+	var httpErr *HTTPError
+	return errors.As(err, &httpErr) && (httpErr.Status == http.StatusNotFound || httpErr.Status == http.StatusMethodNotAllowed || httpErr.Status == http.StatusGone || httpErr.Status == http.StatusNotImplemented)
+}
+
+type sourceURLObservation struct {
+	Known bool
+	URL   *string
+}
+
+type exportedAccountObservation struct {
+	ID          int64
+	Credentials json.RawMessage
+}
+
+func (a *exportedAccountObservation) UnmarshalJSON(data []byte) error {
+	var payload struct {
+		ID          json.RawMessage `json:"id"`
+		AccountID   json.RawMessage `json:"account_id"`
+		AccountIDV2 json.RawMessage `json:"accountId"`
+		Credentials json.RawMessage `json:"credentials"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	rawID := payload.ID
+	if rawID == nil {
+		rawID = payload.AccountID
+	}
+	if rawID == nil {
+		rawID = payload.AccountIDV2
+	}
+	a.ID, _ = decodePositiveInt64(rawID)
+	a.Credentials = payload.Credentials
+	return nil
+}
+
+func decodePositiveInt64(raw json.RawMessage) (int64, bool) {
+	if raw == nil {
+		return 0, false
+	}
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err == nil {
+		value, err := strconv.ParseInt(number.String(), 10, 64)
+		return value, err == nil && value > 0
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return 0, false
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+	return value, err == nil && value > 0
+}
+
+func (c *Sub2Client) exportAccountSourceURLs(ctx context.Context, accountIDs []int64) (map[int64]sourceURLObservation, error) {
+	if len(accountIDs) == 0 {
+		return map[int64]sourceURLObservation{}, nil
+	}
+	requested := make(map[int64]struct{}, len(accountIDs))
+	ids := make([]string, 0, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if accountID <= 0 {
+			continue
+		}
+		if _, duplicate := requested[accountID]; duplicate {
+			continue
+		}
+		requested[accountID] = struct{}{}
+		ids = append(ids, strconv.FormatInt(accountID, 10))
+	}
+	if len(ids) == 0 {
+		return map[int64]sourceURLObservation{}, nil
+	}
+	query := url.Values{"ids": {strings.Join(ids, ",")}, "include_proxies": {"false"}}
+	raw, err := c.request(ctx, http.MethodGet, "/accounts/data?"+query.Encode(), nil, "application/json")
+	if err != nil {
+		return nil, err
+	}
+	items, err := decodeExportedAccountObservations(raw)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[int64]sourceURLObservation, len(items))
+	for _, item := range items {
+		if _, ok := requested[item.ID]; !ok || item.Credentials == nil {
+			continue
+		}
+		known, observedURL := observeSourceBaseURL(item.Credentials)
+		if known {
+			result[item.ID] = sourceURLObservation{Known: true, URL: observedURL}
+		}
+	}
+	return result, nil
+}
+
+func decodeExportedAccountObservations(raw []byte) ([]exportedAccountObservation, error) {
+	data, err := unwrapJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	return findExportedAccountArray(data, 0)
+}
+
+func findExportedAccountArray(raw json.RawMessage, depth int) ([]exportedAccountObservation, error) {
+	if depth > 3 {
+		return nil, errors.New("unexpected Sub2API account export response")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("unexpected Sub2API account export response")
+	}
+	if trimmed[0] == '[' {
+		var accounts []exportedAccountObservation
+		if err := json.Unmarshal(trimmed, &accounts); err != nil {
+			return nil, errors.New("unexpected Sub2API account export response")
+		}
+		return accounts, nil
+	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("unexpected Sub2API account export response")
+	}
+	var payload struct {
+		Accounts json.RawMessage `json:"accounts"`
+		Items    json.RawMessage `json:"items"`
+		Data     json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, errors.New("unexpected Sub2API account export response")
+	}
+	for _, candidate := range []json.RawMessage{payload.Accounts, payload.Items, payload.Data} {
+		if candidate != nil && !bytes.Equal(bytes.TrimSpace(candidate), []byte("null")) {
+			return findExportedAccountArray(candidate, depth+1)
+		}
+	}
+	return nil, errors.New("unexpected Sub2API account export response")
 }
 
 func (c *Sub2Client) GetAccount(ctx context.Context, accountID int64) (Sub2Account, error) {

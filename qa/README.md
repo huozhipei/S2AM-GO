@@ -6,16 +6,35 @@ PostgreSQL database.
 
 The script covers:
 
-- consecutive probe failures, managed pause, and successful restoration;
+- account automation defaults (`30`/`7`/`2`, OpenAI `gpt-5.5`, and a `30`
+  second rate-sync interval);
+- consecutive probe failures, managed pause, successful restoration, and
+  manual scheduling ownership that is never restored by a successful probe;
+- the recent-60-probe Uptime cap, percentage, empty state, range, and compact
+  success/failure timeline;
+- observed source-URL extraction and export fallback behavior, including
+  preservation on an unavailable endpoint, clearing on explicit null, and API
+  credential non-disclosure;
+- Sub2API/NewAPI automatic source classification, operator locking across
+  inventory sync, and separation of observed URLs from user-configured
+  overrides;
 - Sub2API and NewAPI rate synchronization and recharge-ratio conversion;
 - NewAPI `data` and root-level `groups` response shapes;
 - the required NewAPI source-group validation;
+- NewAPI credential-state transitions from `valid` through explicit session
+  expiry to `invalid` and back to `valid`, including check timestamps,
+  tenant-scoped invalid counts, error clearing, and credential non-disclosure;
 - global rate ordering and `gte` group-rate protection;
 - user/site/account tenant isolation, including the same upstream URL for two
   owners;
 - concurrent schema startup, legacy PostgreSQL audit export, daily JSONL name
   snapshots, event pagination, and file/API tenant isolation;
 - login failure throttling.
+
+Focused Go tests cover the credential classifier boundary: ordinary network
+timeouts, non-authentication upstream failures, and missing groups do not mark
+a NewAPI credential as `invalid`; explicit `401`/`403` or Session/Token expiry
+responses do.
 
 ## Prerequisites
 

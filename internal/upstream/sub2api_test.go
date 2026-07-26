@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -68,9 +69,9 @@ func TestSub2ClientListAccountsFollowsReportedTotal(t *testing.T) {
 		items := []map[string]any{}
 		if page == 1 {
 			// Simulate an older/forked server that clamps the requested page size.
-			items = []map[string]any{{"id": 1, "name": "one"}, {"id": 2, "name": "two"}}
+			items = []map[string]any{{"id": 1, "name": "one", "credentials": nil}, {"id": 2, "name": "two", "credentials": nil}}
 		} else if page == 2 {
-			items = []map[string]any{{"id": 3, "name": "three"}}
+			items = []map[string]any{{"id": 3, "name": "three", "credentials": nil}}
 		}
 		writeSub2Envelope(t, w, map[string]any{"items": items, "total": 3, "page": page, "page_size": 2})
 	}, "")
@@ -87,6 +88,176 @@ func TestSub2ClientListAccountsFollowsReportedTotal(t *testing.T) {
 	defer mu.Unlock()
 	if fmt.Sprint(pages) != "[1 2]" {
 		t.Fatalf("pages = %v", pages)
+	}
+}
+
+func TestSub2ClientObservesCredentialBaseURLsAndUsesExportFallback(t *testing.T) {
+	const secret = "exported-api-key-must-not-escape"
+	exportRequests := 0
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/admin/accounts":
+			writeSub2Envelope(t, w, map[string]any{"items": []map[string]any{
+				{"id": 1, "name": "omitted"},
+				{"id": 2, "name": "explicit-null", "credentials": nil},
+				{"id": 3, "name": "inline", "credentials": map[string]any{"baseUrl": "https://inline.example/v1/?token=drop#fragment", "api_key": secret}},
+				{"id": 4, "name": "invalid", "credentials": map[string]any{"base_url": "ftp://invalid.example", "api_key": secret}},
+			}, "total": 4})
+		case "/api/v1/admin/accounts/data":
+			exportRequests++
+			if r.URL.Query().Get("ids") != "1" || r.URL.Query().Get("include_proxies") != "false" {
+				t.Errorf("export query = %q", r.URL.RawQuery)
+			}
+			writeSub2Envelope(t, w, map[string]any{"data": map[string]any{"accounts": []map[string]any{
+				{"account_id": "1", "credentials": map[string]any{"base_url": " https://fallback.example/v1/?api_key=drop#fragment ", "api_key": secret}},
+			}}})
+		default:
+			t.Errorf("unexpected request %s", r.URL.String())
+			http.NotFound(w, r)
+		}
+	}, "")
+	defer server.Close()
+
+	accounts, err := client.ListAccounts(context.Background())
+	if err != nil {
+		t.Fatalf("ListAccounts: %v", err)
+	}
+	if exportRequests != 1 {
+		t.Fatalf("export requests = %d", exportRequests)
+	}
+	if len(accounts) != 4 {
+		t.Fatalf("accounts = %#v", accounts)
+	}
+	if !accounts[0].ObservedSourceBaseURLKnown || accounts[0].ObservedSourceBaseURL == nil || *accounts[0].ObservedSourceBaseURL != "https://fallback.example/v1" {
+		t.Fatalf("fallback observation = %#v", accounts[0])
+	}
+	if !accounts[1].SourceCredentialsPresent || !accounts[1].ObservedSourceBaseURLKnown || accounts[1].ObservedSourceBaseURL != nil {
+		t.Fatalf("explicit null observation = %#v", accounts[1])
+	}
+	if !accounts[2].ObservedSourceBaseURLKnown || accounts[2].ObservedSourceBaseURL == nil || *accounts[2].ObservedSourceBaseURL != "https://inline.example/v1" {
+		t.Fatalf("inline observation = %#v", accounts[2])
+	}
+	if !accounts[3].SourceCredentialsPresent || accounts[3].ObservedSourceBaseURLKnown {
+		t.Fatalf("invalid observation must remain unknown: %#v", accounts[3])
+	}
+	encoded, err := json.Marshal(accounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte(secret)) || bytes.Contains(encoded, []byte("api_key")) || bytes.Contains(encoded, []byte("credentials")) {
+		t.Fatalf("serialized accounts leaked credentials: %s", encoded)
+	}
+}
+
+func TestSub2ClientMissingExportEndpointKeepsObservationUnknown(t *testing.T) {
+	const secret = "error-body-api-key-must-not-escape"
+	exportRequests := 0
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/admin/accounts":
+			items := make([]map[string]any, 201)
+			for index := range items {
+				items[index] = map[string]any{"id": index + 1, "name": "omitted"}
+			}
+			writeSub2Envelope(t, w, map[string]any{"items": items, "total": len(items)})
+		case "/api/v1/admin/accounts/data":
+			exportRequests++
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprintf(w, `{"api_key":%q}`, secret)
+		default:
+			http.NotFound(w, r)
+		}
+	}, "")
+	defer server.Close()
+
+	accounts, err := client.ListAccounts(context.Background())
+	if err != nil {
+		t.Fatalf("optional export failure blocked inventory: %v", err)
+	}
+	if len(accounts) != 201 || accounts[0].ObservedSourceBaseURLKnown || accounts[0].ObservedSourceBaseURL != nil {
+		t.Fatalf("observation should remain unknown: %#v", accounts)
+	}
+	if exportRequests != 1 {
+		t.Fatalf("missing optional export endpoint was retried %d times", exportRequests)
+	}
+	encoded, _ := json.Marshal(accounts)
+	if bytes.Contains(encoded, []byte(secret)) {
+		t.Fatalf("serialized accounts leaked export error body: %s", encoded)
+	}
+}
+
+func TestSub2ClientExportFallbackContinuesAfterTransientBatchFailure(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/admin/accounts":
+			items := make([]map[string]any, 250)
+			for index := range items {
+				items[index] = map[string]any{"id": index + 1, "name": fmt.Sprintf("account-%d", index+1)}
+			}
+			writeSub2Envelope(t, w, map[string]any{"items": items, "total": len(items)})
+		case "/api/v1/admin/accounts/data":
+			ids := strings.Split(r.URL.Query().Get("ids"), ",")
+			if len(ids) > 0 && ids[0] == "1" {
+				http.Error(w, "temporary failure", http.StatusBadGateway)
+				return
+			}
+			exported := make([]map[string]any, 0, len(ids))
+			for _, id := range ids {
+				exported = append(exported, map[string]any{"account_id": id, "credentials": map[string]any{"base_url": "https://source.example/" + id}})
+			}
+			writeSub2Envelope(t, w, map[string]any{"accounts": exported})
+		default:
+			http.NotFound(w, r)
+		}
+	}, "")
+	defer server.Close()
+
+	accounts, err := client.ListAccounts(context.Background())
+	if err != nil {
+		t.Fatalf("ListAccounts: %v", err)
+	}
+	if accounts[0].ObservedSourceBaseURLKnown {
+		t.Fatalf("failed first batch unexpectedly produced an observation: %#v", accounts[0])
+	}
+	for _, index := range []int{100, 200, 249} {
+		if !accounts[index].ObservedSourceBaseURLKnown || accounts[index].ObservedSourceBaseURL == nil {
+			t.Fatalf("later account %d was starved: %#v", index+1, accounts[index])
+		}
+	}
+}
+
+func TestObserveSourceBaseURLValidation(t *testing.T) {
+	longURL := "https://example.test/" + strings.Repeat("a", maxObservedSourceURLBytes)
+	tests := []struct {
+		name  string
+		raw   string
+		known bool
+		want  string
+	}{
+		{name: "null", raw: `null`, known: true},
+		{name: "empty object", raw: `{}`, known: true},
+		{name: "snake case", raw: `{"base_url":"https://example.test/root/?token=drop#fragment"}`, known: true, want: "https://example.test/root"},
+		{name: "camel case", raw: `{"baseUrl":"http://example.test/"}`, known: true, want: "http://example.test"},
+		{name: "empty value", raw: `{"base_url":"  "}`, known: true},
+		{name: "unsupported scheme", raw: `{"base_url":"ftp://example.test"}`},
+		{name: "userinfo", raw: `{"base_url":"https://user:secret@example.test"}`},
+		{name: "non object", raw: `"https://example.test"`},
+		{name: "too long", raw: fmt.Sprintf(`{"base_url":%q}`, longURL)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			known, value := observeSourceBaseURL(json.RawMessage(test.raw))
+			if known != test.known {
+				t.Fatalf("known = %v, want %v", known, test.known)
+			}
+			if test.want == "" {
+				if value != nil {
+					t.Fatalf("value = %q, want nil", *value)
+				}
+			} else if value == nil || *value != test.want {
+				t.Fatalf("value = %v, want %q", value, test.want)
+			}
+		})
 	}
 }
 

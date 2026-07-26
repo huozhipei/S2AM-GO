@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type account struct {
@@ -30,13 +31,20 @@ type groupRef struct {
 }
 
 type state struct {
-	mu            sync.Mutex
-	accounts      map[int64]*account
-	probeSuccess  map[int64]bool
-	probeFailures map[int64]map[string]any
-	billingRate   map[int64]float64
-	groupRate     float64
-	groupUpdates  int
+	mu                    sync.Mutex
+	accounts              map[int64]*account
+	probeSuccess          map[int64]bool
+	probeFailures         map[int64]map[string]any
+	probeDelayMS          map[int64]int
+	probeRequests         map[int64]int
+	schedulingFailures    map[int64]bool
+	billingRate           map[int64]float64
+	groupRate             float64
+	groupUpdates          int
+	exportAvailable       bool
+	exportCredentialsNull map[int64]bool
+	exportRequests        int
+	newAPIAuthValid       bool
 }
 
 func main() {
@@ -56,6 +64,7 @@ func main() {
 	mux.HandleFunc("/control/reset", s.resetControl)
 	mux.HandleFunc("/control/stats", s.controlStats)
 	mux.HandleFunc("/control/", s.control)
+	mux.HandleFunc("/newapi/api/status", s.newAPIStatus)
 	mux.HandleFunc("/newapi/api/user/self/groups", s.newAPIGroups)
 	mux.HandleFunc("/newapi/api/user/self", s.newAPISelf)
 	mux.HandleFunc("/newapi/api/pricing", s.newAPIPricing)
@@ -71,10 +80,16 @@ func newState() *state {
 			101: {ID: 101, Name: "Claude primary", Platform: "anthropic", Type: "apikey", Status: "active", Schedulable: true, Priority: 20, RateMultiplier: 1, AccountGroups: []groupRef{{GroupID: 1, Priority: 20}}},
 			102: {ID: 102, Name: "OpenAI standby", Platform: " OpenAI ", Type: "apikey", Status: "active", Schedulable: true, Priority: 20, RateMultiplier: 1, AccountGroups: []groupRef{{GroupID: 1, Priority: 20}}},
 		},
-		probeSuccess:  map[int64]bool{101: true, 102: true},
-		probeFailures: make(map[int64]map[string]any),
-		billingRate:   map[int64]float64{101: 0.75, 102: 1.25},
-		groupRate:     1,
+		probeSuccess:          map[int64]bool{101: true, 102: true},
+		probeFailures:         make(map[int64]map[string]any),
+		probeDelayMS:          make(map[int64]int),
+		probeRequests:         make(map[int64]int),
+		schedulingFailures:    make(map[int64]bool),
+		billingRate:           map[int64]float64{101: 0.75, 102: 1.25},
+		groupRate:             1,
+		exportAvailable:       true,
+		exportCredentialsNull: make(map[int64]bool),
+		newAPIAuthValid:       true,
 	}
 }
 
@@ -105,6 +120,10 @@ func (s *state) admin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/v1/admin")
+	if strings.HasPrefix(path, "/accounts/") && strings.HasSuffix(path, "/test") && r.Method == http.MethodPost {
+		s.accountProbe(w, path)
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
@@ -130,6 +149,8 @@ func (s *state) admin(w http.ResponseWriter, r *http.Request) {
 			items = append(items, &copy)
 		}
 		write(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{"items": items, "total": len(items), "page": 1, "page_size": 200}})
+	case path == "/accounts/data" && r.Method == http.MethodGet:
+		s.exportAccountData(w, r)
 	case path == "/system/version" && r.Method == http.MethodGet:
 		write(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]string{"version": "qa-1.0"}})
 	case strings.HasPrefix(path, "/accounts/"):
@@ -137,6 +158,46 @@ func (s *state) admin(w http.ResponseWriter, r *http.Request) {
 	default:
 		write(w, http.StatusNotFound, map[string]any{"code": 404, "message": "not found"})
 	}
+}
+
+func (s *state) exportAccountData(w http.ResponseWriter, r *http.Request) {
+	s.exportRequests++
+	if !s.exportAvailable {
+		write(w, http.StatusNotFound, map[string]any{"code": 404, "message": "account export is unavailable"})
+		return
+	}
+	if r.URL.Query().Get("include_proxies") != "false" {
+		write(w, http.StatusBadRequest, map[string]any{"code": 400, "message": "include_proxies must be false"})
+		return
+	}
+	requested := make(map[int64]struct{})
+	for _, rawID := range strings.Split(r.URL.Query().Get("ids"), ",") {
+		accountID, err := strconv.ParseInt(strings.TrimSpace(rawID), 10, 64)
+		if err == nil && accountID > 0 {
+			requested[accountID] = struct{}{}
+		}
+	}
+	items := make([]map[string]any, 0, len(requested))
+	for accountID := range requested {
+		if s.accounts[accountID] == nil {
+			continue
+		}
+		baseURL := "https://source.example.test/v1/?api_key=query-secret#fragment"
+		if accountID == 102 {
+			baseURL = "http://" + r.Host + "/newapi/v1?api_key=query-secret#fragment"
+		}
+		var credentials any = map[string]any{
+			"base_url": baseURL,
+			"api_key":  "qa-export-secret-never-return",
+		}
+		if s.exportCredentialsNull[accountID] {
+			credentials = nil
+		}
+		items = append(items, map[string]any{"account_id": strconv.FormatInt(accountID, 10), "credentials": credentials})
+	}
+	write(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{
+		"type": "s2api.accounts", "version": 1, "accounts": items,
+	}})
 }
 
 func (s *state) accountRoute(w http.ResponseWriter, r *http.Request, path string) {
@@ -176,27 +237,16 @@ func (s *state) accountRoute(w http.ResponseWriter, r *http.Request, path string
 	}
 	switch parts[2] {
 	case "schedulable":
+		if s.schedulingFailures[id] {
+			write(w, http.StatusServiceUnavailable, map[string]any{"code": 503, "message": "simulated scheduling update failure"})
+			return
+		}
 		var update struct {
 			Schedulable bool `json:"schedulable"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&update)
 		item.Schedulable = update.Schedulable
 		write(w, http.StatusOK, map[string]any{"code": 0, "data": item})
-	case "test":
-		if s.probeSuccess[id] {
-			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprintln(w, "data: {\"type\":\"test_complete\",\"status\":\"succeeded\",\"success\":true,\"latency_ms\":12}")
-			fmt.Fprintln(w)
-		} else {
-			w.Header().Set("Content-Type", "text/event-stream")
-			failure := map[string]any{"type": "test_complete", "status": "failed", "success": false, "error": "simulated failure"}
-			for key, value := range s.probeFailures[id] {
-				failure[key] = value
-			}
-			encoded, _ := json.Marshal(failure)
-			fmt.Fprintf(w, "data: %s\n", encoded)
-			fmt.Fprintln(w)
-		}
 	case "models":
 		write(w, http.StatusOK, map[string]any{"code": 0, "data": []map[string]any{
 			{"id": "test-model", "type": "model", "display_name": "Test model"},
@@ -212,6 +262,43 @@ func (s *state) accountRoute(w http.ResponseWriter, r *http.Request, path string
 	}
 }
 
+func (s *state) accountProbe(w http.ResponseWriter, path string) {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) != 3 {
+		write(w, http.StatusNotFound, map[string]any{"code": 404})
+		return
+	}
+	id, _ := strconv.ParseInt(parts[1], 10, 64)
+	s.mu.Lock()
+	if s.accounts[id] == nil {
+		s.mu.Unlock()
+		write(w, http.StatusNotFound, map[string]any{"code": 404})
+		return
+	}
+	probeSuccess := s.probeSuccess[id]
+	probeFailure := s.probeFailures[id]
+	probeDelay := s.probeDelayMS[id]
+	s.probeRequests[id]++
+	s.mu.Unlock()
+
+	if probeDelay > 0 {
+		time.Sleep(time.Duration(probeDelay) * time.Millisecond)
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	if probeSuccess {
+		fmt.Fprintln(w, "data: {\"type\":\"test_complete\",\"status\":\"succeeded\",\"success\":true,\"latency_ms\":12}")
+		fmt.Fprintln(w)
+		return
+	}
+	failure := map[string]any{"type": "test_complete", "status": "failed", "success": false, "error": "simulated failure"}
+	for key, value := range probeFailure {
+		failure[key] = value
+	}
+	encoded, _ := json.Marshal(failure)
+	fmt.Fprintf(w, "data: %s\n", encoded)
+	fmt.Fprintln(w)
+}
+
 func (s *state) resetControl(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		write(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -222,9 +309,16 @@ func (s *state) resetControl(w http.ResponseWriter, r *http.Request) {
 	s.accounts = fresh.accounts
 	s.probeSuccess = fresh.probeSuccess
 	s.probeFailures = fresh.probeFailures
+	s.probeDelayMS = fresh.probeDelayMS
+	s.probeRequests = fresh.probeRequests
+	s.schedulingFailures = fresh.schedulingFailures
 	s.billingRate = fresh.billingRate
 	s.groupRate = fresh.groupRate
 	s.groupUpdates = fresh.groupUpdates
+	s.exportAvailable = fresh.exportAvailable
+	s.exportCredentialsNull = fresh.exportCredentialsNull
+	s.exportRequests = fresh.exportRequests
+	s.newAPIAuthValid = fresh.newAPIAuthValid
 	s.mu.Unlock()
 	write(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -236,7 +330,10 @@ func (s *state) controlStats(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	write(w, http.StatusOK, map[string]any{"group_rate": s.groupRate, "group_updates": s.groupUpdates})
+	write(w, http.StatusOK, map[string]any{
+		"group_rate": s.groupRate, "group_updates": s.groupUpdates, "export_requests": s.exportRequests,
+		"probe_requests": s.probeRequests,
+	})
 }
 
 func (s *state) control(w http.ResponseWriter, r *http.Request) {
@@ -250,9 +347,15 @@ func (s *state) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var update struct {
-		ProbeSuccess *bool          `json:"probe_success"`
-		ProbeFailure map[string]any `json:"probe_failure"`
-		BillingRate  *float64       `json:"billing_rate"`
+		ProbeSuccess          *bool          `json:"probe_success"`
+		ProbeFailure          map[string]any `json:"probe_failure"`
+		ProbeDelayMS          *int           `json:"probe_delay_ms"`
+		Schedulable           *bool          `json:"schedulable"`
+		SchedulingFailure     *bool          `json:"scheduling_failure"`
+		BillingRate           *float64       `json:"billing_rate"`
+		ExportAvailable       *bool          `json:"export_available"`
+		ExportCredentialsNull *bool          `json:"export_credentials_null"`
+		NewAPIAuthValid       *bool          `json:"newapi_auth_valid"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&update)
 	s.mu.Lock()
@@ -263,13 +366,38 @@ func (s *state) control(w http.ResponseWriter, r *http.Request) {
 	if update.ProbeFailure != nil {
 		s.probeFailures[id] = update.ProbeFailure
 	}
+	if update.ProbeDelayMS != nil && *update.ProbeDelayMS >= 0 && *update.ProbeDelayMS <= 10_000 {
+		s.probeDelayMS[id] = *update.ProbeDelayMS
+	}
+	if update.Schedulable != nil && s.accounts[id] != nil {
+		s.accounts[id].Schedulable = *update.Schedulable
+	}
+	if update.SchedulingFailure != nil {
+		s.schedulingFailures[id] = *update.SchedulingFailure
+	}
 	if update.BillingRate != nil {
 		s.billingRate[id] = *update.BillingRate
+	}
+	if update.ExportAvailable != nil {
+		s.exportAvailable = *update.ExportAvailable
+	}
+	if update.ExportCredentialsNull != nil {
+		s.exportCredentialsNull[id] = *update.ExportCredentialsNull
+	}
+	if update.NewAPIAuthValid != nil {
+		s.newAPIAuthValid = *update.NewAPIAuthValid
 	}
 	write(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func authNewAPI(w http.ResponseWriter, r *http.Request) bool {
+func (s *state) authNewAPI(w http.ResponseWriter, r *http.Request) bool {
+	s.mu.Lock()
+	authValid := s.newAPIAuthValid
+	s.mu.Unlock()
+	if !authValid {
+		write(w, http.StatusUnauthorized, map[string]any{"success": false, "message": "session expired"})
+		return false
+	}
 	if r.Header.Get("Authorization") != "Bearer test-newapi-key" || r.Header.Get("New-Api-User") != "7" {
 		write(w, http.StatusUnauthorized, map[string]any{"success": false, "message": "invalid credential"})
 		return false
@@ -277,8 +405,14 @@ func authNewAPI(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+func (s *state) newAPIStatus(w http.ResponseWriter, _ *http.Request) {
+	write(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{
+		"system_name": "QA NewAPI", "quota_per_unit": 500000, "version": "qa-1.0",
+	}})
+}
+
 func (s *state) newAPIGroups(w http.ResponseWriter, r *http.Request) {
-	if !authNewAPI(w, r) {
+	if !s.authNewAPI(w, r) {
 		return
 	}
 	write(w, http.StatusOK, map[string]any{"success": true, "message": "", "data": map[string]any{
@@ -289,7 +423,7 @@ func (s *state) newAPIGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *state) newAPIDirectGroups(w http.ResponseWriter, r *http.Request) {
-	if !authNewAPI(w, r) {
+	if !s.authNewAPI(w, r) {
 		return
 	}
 	write(w, http.StatusOK, map[string]any{"success": true, "groups": map[string]any{
@@ -298,7 +432,7 @@ func (s *state) newAPIDirectGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *state) newAPISelf(w http.ResponseWriter, r *http.Request) {
-	if !authNewAPI(w, r) {
+	if !s.authNewAPI(w, r) {
 		return
 	}
 	write(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"group": "default"}})

@@ -105,6 +105,7 @@ export interface ManagedGroup {
 
 export type HealthState = "unknown" | "healthy" | "failing" | "paused";
 export type SourceType = "sub2api" | "newapi";
+export type SourceCredentialState = "unknown" | "valid" | "invalid";
 export type FailureReason = "AUTH" | "BALANCE" | "RATE_LIMIT" | "UPSTREAM" | "TIMEOUT" | "CONFIGURATION" | "UNKNOWN";
 
 export interface Account {
@@ -128,7 +129,11 @@ export interface Account {
   rate_sync_interval_seconds: number;
   source_type: SourceType;
   source_base_url?: string;
+  observed_source_base_url: string | null;
+  source_type_locked: boolean;
   source_credential_set: boolean;
+  source_credential_state: SourceCredentialState;
+  source_credential_checked_at?: string;
   source_user_id?: string;
   source_group?: string;
   recharge_ratio: number;
@@ -150,6 +155,13 @@ export interface Account {
   last_failure_http_status?: number;
   last_rate_sync_at?: string;
   last_error?: string;
+  uptime_percent: number | null;
+  uptime_successes: number;
+  uptime_total: number;
+  uptime_window_size: number;
+  uptime_window_started_at?: string;
+  uptime_window_ended_at?: string;
+  uptime_timeline: string;
   groups: GroupSummary[];
 }
 
@@ -162,6 +174,7 @@ export interface AccountSettingsInput {
   rate_sync_enabled: boolean;
   rate_sync_interval_seconds: number;
   source_type: SourceType;
+  source_type_locked: boolean;
   source_base_url: string | null;
   source_credential?: string;
   clear_source_credential?: boolean;

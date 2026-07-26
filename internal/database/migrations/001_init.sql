@@ -87,18 +87,27 @@ CREATE TABLE upstream_accounts (
   observed_at timestamptz NOT NULL DEFAULT now(),
 
   health_enabled boolean NOT NULL DEFAULT false,
-  probe_interval_seconds integer NOT NULL DEFAULT 300 CHECK (probe_interval_seconds BETWEEN 10 AND 86400),
-  probe_timeout_seconds integer NOT NULL DEFAULT 60 CHECK (probe_timeout_seconds BETWEEN 3 AND 600),
-  failure_threshold integer NOT NULL DEFAULT 3 CHECK (failure_threshold BETWEEN 1 AND 100),
+  probe_interval_seconds integer NOT NULL DEFAULT 30 CHECK (probe_interval_seconds BETWEEN 10 AND 86400),
+  probe_timeout_seconds integer NOT NULL DEFAULT 7 CHECK (probe_timeout_seconds BETWEEN 3 AND 600),
+  failure_threshold integer NOT NULL DEFAULT 2 CHECK (failure_threshold BETWEEN 1 AND 100),
   probe_model text,
 
   rate_sync_enabled boolean NOT NULL DEFAULT false,
-  rate_sync_interval_seconds integer NOT NULL DEFAULT 1800 CHECK (rate_sync_interval_seconds BETWEEN 30 AND 604800),
+  rate_sync_interval_seconds integer NOT NULL DEFAULT 30 CHECK (rate_sync_interval_seconds BETWEEN 30 AND 604800),
   source_type text NOT NULL DEFAULT 'sub2api' CHECK (source_type IN ('sub2api', 'newapi')),
+  source_type_locked boolean NOT NULL DEFAULT false,
   source_base_url text,
   source_credential_ciphertext text,
+  source_credential_state text NOT NULL DEFAULT 'unknown' CHECK (source_credential_state IN ('unknown', 'valid', 'invalid')),
+  source_credential_checked_at timestamptz,
   source_user_id text,
   source_group text,
+  observed_source_base_url text CHECK (
+    observed_source_base_url IS NULL OR (
+      char_length(observed_source_base_url) BETWEEN 1 AND 2048 AND
+      observed_source_base_url ~ '^https?://'
+    )
+  ),
   recharge_ratio numeric(20,8) NOT NULL DEFAULT 1 CHECK (recharge_ratio > 0),
   source_rate_multiplier numeric(20,8),
   source_rate_endpoint text,
@@ -113,6 +122,9 @@ CREATE TABLE upstream_accounts (
   health_state text NOT NULL DEFAULT 'unknown' CHECK (health_state IN ('unknown', 'healthy', 'failing', 'paused')),
   consecutive_failures integer NOT NULL DEFAULT 0,
   managed_hold boolean NOT NULL DEFAULT false,
+  probe_sequence bigint NOT NULL DEFAULT 0 CHECK (probe_sequence >= 0),
+  applied_probe_sequence bigint NOT NULL DEFAULT 0 CHECK (applied_probe_sequence >= 0 AND applied_probe_sequence <= probe_sequence),
+  scheduling_generation bigint NOT NULL DEFAULT 0 CHECK (scheduling_generation >= 0),
   next_probe_at timestamptz NOT NULL DEFAULT now(),
   next_rate_sync_at timestamptz NOT NULL DEFAULT now(),
   work_lease_until timestamptz,

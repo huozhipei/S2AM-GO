@@ -17,6 +17,8 @@ S2AM-GO 是面向 Sub2API 的轻量账号调度与运维控制台。后端使用
 - 原本已由人工暂停的账号不会被 S2AM-GO 认领，因此不会在探测成功时被意外启用。
 - 关闭普通探活后，已经由系统暂停的账号仍会继续恢复探测，直至成功，避免账号永久卡在托管暂停状态。
 
+账号页的“调度”开关表达人工调度意图，与健康探测开关相互独立。人工关闭会写入 `schedulable=false` 并清除 `managed_hold`，后续探测即使成功也不会自行开启；探测失败达到阈值造成的暂停则保持人工意图为开启，以 `managed_hold=true` 标记为 S2AM-GO 托管，探测成功后才自动恢复。人工重新开启或关闭调度都会结束此前的托管暂停归属。
+
 失败探测会保留上游 HTTP 状态（能够取得时），并归类为稳定的 API 枚举：
 
 | 分类 | 含义 |
@@ -30,6 +32,8 @@ S2AM-GO 是面向 Sub2API 的轻量账号调度与运维控制台。后端使用
 | `UNKNOWN` | 证据不足，无法归入以上类别 |
 
 分类时先识别错误正文的语义，再使用 HTTP 状态兜底，因此即使余额不足被上游包装为 `401`、`403` 或 `429`，仍会归为 `BALANCE`。账号页显示分类及 HTTP 状态；最近一次失败为 `BALANCE` 的账号会使用淡红底色和红色左侧标识。探测成功后会清除最近失败分类和状态。
+
+账号页的 Uptime 按最近 `60` 次探测计算，定时探测和手工“立即测活”都计入样本；它不是固定时长的时间窗口。百分比为窗口内成功次数除以实际样本数，界面同时显示成功数/样本数、从旧到新的成功/失败时间线及窗口起止时间。未发生过探测时百分比为暂无、计数为 `0/0`。
 
 ### 倍率同步
 
@@ -48,9 +52,15 @@ effective_rate = source_rate / recharge_ratio
 
 开启 NewAPI 倍率同步前必须显式绑定 `source_group`，避免把用户当前分组或同名账号猜测成实际成本分组。设置页可以用尚未保存的地址和凭据预览源站分组，再选择准确分组。凭据使用 AES-256-GCM 加密后存入 PostgreSQL，API 不回显明文。
 
+每个 NewAPI 账号会维护独立的源站凭据状态：`unknown` 表示尚未验证或源站地址、凭据、用户 ID 等配置刚发生变化，`valid` 表示最近一次读取分组或倍率同步已通过认证，`invalid` 表示源站明确拒绝了凭据。只有 NewAPI 返回 `401/403`，或响应明确表达 Session、Token、登录状态或凭据已过期/无效，才会写入 `invalid`；普通网络错误、超时、服务端故障和分组缺失不会被误判为凭据过期，也不会覆盖已有状态。账号页会对 `invalid` 账号显示红色底色和“NewAPI 凭据失效”标识，并在页面顶部显示当前租户的失效账号总数。更新凭据后状态先回到 `unknown`，下一次读取分组或倍率同步成功时恢复为 `valid`，告警随之消失。
+
+库存同步会把 Sub2API 账号资料中观察到的上游地址保存为只读的 `observed_source_base_url`；NewAPI 设置中由用户确认或修改的地址保存为独立的 `source_base_url`。观察值后续变化不会覆盖用户值，切换到 NewAPI 时界面会在用户值为空的情况下用观察值预填，但输入框仍可编辑。账号名称会优先使用用户配置值、其次使用观察值作为源站外链，并在新标签页打开；没有可用地址时只显示文本。
+
+S2AM-GO 在库存同步时根据账号平台、类型、凭据元数据和账单探测标记区分 Sub2API/NewAPI；对仍无法判断且符合条件的 OpenAI API Key 上游，还会使用受限 HTTP 客户端检查源站 `/api/status`。无法确认时保留或使用 `sub2api`。在账号设置中手工选择来源类型会置 `source_type_locked=true`，后续库存同步不会再用自动分类覆盖该选择。
+
 ### 分组倍率跟踪
 
-左侧“分组”页面展示当前用户各 Sub2API 站点同步到的分组、当前倍率、成员数、绑定来源、规则状态和最近应用结果。分组倍率规则以一个已同步的 Sub2API 分组为写回目标；每个目标最多绑定当前用户拥有的 100 个账号，来源账号可以位于该用户的不同站点。计算使用来源账号当前写入 Sub2API 的 `rate_multiplier`，已删除、不可用或倍率为空的绑定不会参与计算。
+顶部导航中的“分组”页面展示当前用户各 Sub2API 站点同步到的分组、当前倍率、成员数、绑定来源、规则状态和最近应用结果。分组倍率规则以一个已同步的 Sub2API 分组为写回目标；每个目标最多绑定当前用户拥有的 100 个账号，来源账号可以位于该用户的不同站点。计算使用来源账号当前写入 Sub2API 的 `rate_multiplier`，已删除、不可用或倍率为空的绑定不会参与计算。
 
 | 模式 | 计算基值 |
 | --- | --- |
@@ -240,13 +250,13 @@ Bash/WSL/Linux：
 
 ```bash
 chmod +x scripts/build-release.sh
-VERSION=v0.1.0 ./scripts/build-release.sh
+VERSION=vX.Y.Z ./scripts/build-release.sh
 ```
 
 PowerShell：
 
 ```powershell
-$env:VERSION = "v0.1.0"
+$env:VERSION = "vX.Y.Z"
 ./scripts/build-release.ps1
 ```
 
@@ -392,7 +402,7 @@ server {
 2. 管理员按需创建普通用户。
 3. 当前用户添加自己的 Sub2API 根地址和 Admin API Key，先执行连接测试。
 4. 同步库存，确认账号、分组、倍率和当前优先级。
-5. 如需跟踪分组成本，在左侧“分组”页绑定来源账号，先保存并手动应用一次规则。
+5. 如需跟踪分组成本，在顶部导航的“分组”页绑定来源账号，先保存并手动应用一次规则。
 6. 先为少量账号分别启用探活、倍率同步、排序或保护，并运行手动动作验证。
 7. 检查活动日志和 Sub2API 实际字段，再逐步扩大范围。
 
@@ -409,13 +419,15 @@ server {
 
 | 参数 | 范围 | 默认值 |
 | --- | --- | --- |
-| 探测间隔 | `10` 到 `86400` 秒 | `300` |
-| 探测超时 | `3` 到 `600` 秒 | `60` |
-| 连续失败阈值 | `1` 到 `100` | `3` |
-| 测试模型 | 最多 200 字符；空值使用 Sub2API 默认 | 空 |
-| 倍率同步间隔 | `30` 到 `604800` 秒 | `1800` |
+| 探测间隔 | `10` 到 `86400` 秒 | `30` |
+| 探测超时 | `3` 到 `600` 秒 | `7` |
+| 连续失败阈值 | `1` 到 `100` | `2` |
+| 测试模型 | 最多 200 字符；空值使用 Sub2API 默认 | OpenAI 账号为 `gpt-5.5`，其他账号为空 |
+| 倍率同步间隔 | `30` 到 `604800` 秒 | `30` |
 | 充值换算比 | `> 0` 且 `<= 1000000` | `1` |
 | 保护优先级 | `0` 到 `1000000` | `999` |
+
+升级迁移只会调整仍使用旧默认值且对应自动化尚未启用的账号；已启用或已手工修改的配置不会被覆盖。
 
 ## HTTP API 与会话行为
 
@@ -441,6 +453,7 @@ API 前缀为 `/api/v1`。成功响应统一为 `{"data": ...}`；错误响应�
 | `GET` | `/api/v1/accounts` | 账号列表（最多 2000 条）；支持 `site_id`、`search`、`state`、`platform`、`group_id` |
 | `GET` | `/api/v1/accounts/filter-options` | 当前用户可用筛选项；返回 `platforms` 及带 `id/name/site_id/site_name` 的 `groups` |
 | `PUT` | `/api/v1/accounts/{accountID}/settings` | 完整更新四类账号开关和参数 |
+| `PUT` | `/api/v1/accounts/{accountID}/scheduling` | 人工设置账号调度状态并清除 `managed_hold`；请求体为 `{"schedulable":true/false}` |
 | `POST` | `/api/v1/accounts/{accountID}/probe` | 立即探测 |
 | `POST` | `/api/v1/accounts/{accountID}/rate-sync` | 立即同步倍率 |
 | `GET` | `/api/v1/accounts/{accountID}/models` | 读取该 Sub2API 账号可用的探测模型 |
@@ -455,6 +468,8 @@ API 前缀为 `/api/v1`。成功响应统一为 `{"data": ...}`；错误响应�
 | `PATCH/DELETE` | `/api/v1/users/{userID}` | 管理员更新/删除用户 |
 
 `GET /accounts` 的 `state` 接受 `all/healthy/failing/paused/unknown`；`platform` 做不区分大小写的精确匹配，`group_id` 使用 S2AM-GO 同步后生成的本地分组 UUID。筛选条件可以组合，数据始终限制在当前用户拥有的站点内。
+
+账号响应中的 `source_base_url` 是用户可编辑的 NewAPI 覆盖值，`observed_source_base_url` 是最近库存同步观察到的只读值，二者独立；`source_type_locked` 表示来源类型是否已由人工设置。`source_credential_state` 为 `unknown`、`valid` 或 `invalid`，`source_credential_checked_at` 是最近一次明确认证成功或失败的时间；`GET /accounts/filter-options` 的 `invalid_source_credentials` 返回当前租户的 NewAPI 失效凭据总数。`managed_hold` 只表示当前停调由健康探测托管，不表示人工关闭。Uptime 字段以 `uptime_window_size=60` 为上限，`uptime_total`/`uptime_successes` 是实际窗口计数，`uptime_percent` 在没有样本时为 `null`，`uptime_timeline` 使用按新到旧排列的 `S`/`F` 紧凑状态串。
 
 `PUT /accounts/{accountID}/settings` 是完整设置替换，不是单字段补丁；客户端应提交当前四类开关及全部数值。NewAPI 凭据留空表示保留已保存值，只有 `clear_source_credential=true` 才清除。站点 `PATCH` 同样要求名称、根地址和各间隔等完整可变配置，`api_key` 可以留空以保留旧值。分组 `PUT /config` 也会完整替换绑定列表；`bindings` 是按计算顺序排列的账号 UUID 数组，`apply=true` 仅在规则同时 `enabled=true` 时立即应用。
 

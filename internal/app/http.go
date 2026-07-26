@@ -73,6 +73,7 @@ func (a *App) Router() http.Handler {
 			protected.Get("/accounts/filter-options", a.wrap(a.accountFilterOptions))
 			protected.Route("/accounts/{accountID}", func(account chi.Router) {
 				account.Put("/settings", a.wrap(a.updateAccountSettings))
+				account.Put("/scheduling", a.wrap(a.updateAccountScheduling))
 				account.Post("/probe", a.wrap(a.probeAccountHandler))
 				account.Post("/rate-sync", a.wrap(a.rateSyncAccountHandler))
 				account.Get("/models", a.wrap(a.listAccountModels))

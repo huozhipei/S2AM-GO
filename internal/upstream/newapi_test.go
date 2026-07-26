@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,30 @@ import (
 	"sync"
 	"testing"
 )
+
+func TestIsNewAPIAuthenticationError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "unauthorized", err: &HTTPError{System: "NewAPI", Status: http.StatusUnauthorized}, want: true},
+		{name: "forbidden", err: &HTTPError{System: "NewAPI", Status: http.StatusForbidden}, want: true},
+		{name: "json rejection", err: errors.New("NewAPI rejected request: session expired"), want: true},
+		{name: "localized rejection", err: errors.New("NewAPI rejected request: 登录已过期"), want: true},
+		{name: "other upstream", err: &HTTPError{System: "Sub2API", Status: http.StatusUnauthorized}, want: false},
+		{name: "server error", err: &HTTPError{System: "NewAPI", Status: http.StatusBadGateway, Detail: "upstream unavailable"}, want: false},
+		{name: "timeout", err: context.DeadlineExceeded, want: false},
+		{name: "missing group", err: errors.New("NewAPI group default was not found"), want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := IsNewAPIAuthenticationError(test.err); got != test.want {
+				t.Fatalf("IsNewAPIAuthenticationError(%v) = %t, want %t", test.err, got, test.want)
+			}
+		})
+	}
+}
 
 func TestParseNewAPIGroups(t *testing.T) {
 	rates := parseNewAPIGroups(map[string]any{"data": map[string]any{"groups": map[string]any{

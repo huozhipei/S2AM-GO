@@ -2,22 +2,25 @@ import {
   ArrowDownUp,
   CircleAlert,
   Database,
+  ExternalLink,
   Gauge,
   Layers3,
   HeartPulse,
   ListFilter,
   Pencil,
   Play,
+  Power,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api, errorMessage, json } from "../api";
-import { formatDate, formatRate, settingsFromAccount } from "../lib";
-import type { Account, AccountSettingsInput, FailureReason, HealthState, ProbeModel, Site, SourceGroup } from "../types";
+import { effectiveSourceBaseURL, formatDate, formatPercent, formatRate, settingsFromAccount } from "../lib";
+import type { Account, AccountSettingsInput, FailureReason, HealthState, ProbeModel, Site, SourceGroup, SourceType } from "../types";
 import {
   Badge,
   Button,
@@ -51,6 +54,7 @@ interface RateSyncResponse {
 interface AccountFilterOptions {
   platforms: string[];
   groups: Array<{ id: string; name: string; site_id: string; site_name: string }>;
+  invalid_source_credentials: number;
 }
 
 export function AccountsPage() {
@@ -62,7 +66,7 @@ export function AccountsPage() {
   const [state, setState] = useState("all");
   const [platform, setPlatform] = useState("");
   const [groupID, setGroupID] = useState("");
-  const [filterOptions, setFilterOptions] = useState<AccountFilterOptions>({ platforms: [], groups: [] });
+  const [filterOptions, setFilterOptions] = useState<AccountFilterOptions>({ platforms: [], groups: [], invalid_source_credentials: 0 });
   const [editing, setEditing] = useState<Account | null>(null);
   const [busy, setBusy] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -90,6 +94,10 @@ export function AccountsPage() {
       setRefreshing(false);
     }
   }, [query]);
+
+  const loadFilterOptions = useCallback(async () => {
+    setFilterOptions(await api<AccountFilterOptions>("/accounts/filter-options"));
+  }, []);
 
   useEffect(() => {
     void Promise.all([api<Site[]>("/sites"), api<AccountFilterOptions>("/accounts/filter-options")])
@@ -123,6 +131,23 @@ export function AccountsPage() {
     }
   }
 
+  async function updateScheduling(account: Account, schedulable: boolean) {
+    setBusy(`${account.id}:scheduling`);
+    try {
+      const updated = await api<Account>(`/accounts/${account.id}/scheduling`, {
+        method: "PUT",
+        ...json({ schedulable }),
+      });
+      replaceAccount(updated);
+      toast(schedulable ? "账号调度已手动开启" : "账号调度已手动关闭", "success");
+    } catch (cause) {
+      toast(errorMessage(cause), "error");
+      await loadAccounts(true);
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function runAccountAction(account: Account, action: "probe" | "rate-sync") {
     setBusy(`${account.id}:${action}`);
     try {
@@ -138,11 +163,12 @@ export function AccountsPage() {
       } else {
         const response = await api<RateSyncResponse>(`/accounts/${account.id}/rate-sync`, { method: "POST" });
         replaceAccount(response.account);
+        await loadFilterOptions();
         toast(`倍率已写回：${formatRate(response.result.effective_rate)}（源站 ${formatRate(response.result.source_rate)}）`, "success");
       }
     } catch (cause) {
       toast(errorMessage(cause), "error");
-      await loadAccounts(true);
+      await Promise.all([loadAccounts(true), loadFilterOptions()]);
     } finally {
       setBusy("");
     }
@@ -152,6 +178,8 @@ export function AccountsPage() {
   if (!accounts) return <ErrorState message={error} retry={() => void loadAccounts()} />;
 
   const filtersActive = Boolean(search || siteID || state !== "all" || platform || groupID);
+  const visibleInvalidSourceAccounts = accounts.filter((account) => account.source_type === "newapi" && account.source_credential_state === "invalid");
+  const invalidSourceCredentialCount = Math.max(filterOptions.invalid_source_credentials, visibleInvalidSourceAccounts.length);
 
   return (
     <div className="page accounts-page">
@@ -160,11 +188,21 @@ export function AccountsPage() {
         title="账号"
         description="每项自动化策略均可按账号独立启用"
         actions={
-          <IconButton label="刷新账号" onClick={() => void loadAccounts(true)} disabled={refreshing}>
+          <IconButton label="刷新账号" onClick={() => void Promise.all([loadAccounts(true), loadFilterOptions()])} disabled={refreshing}>
             <RefreshCw size={17} className={refreshing ? "spin" : undefined} />
           </IconButton>
         }
       />
+
+      {invalidSourceCredentialCount ? (
+        <div className="source-auth-alert" role="alert">
+          <ShieldAlert size={18} aria-hidden="true" />
+          <span>
+            <strong>{invalidSourceCredentialCount} 个 NewAPI 账号的源站凭据已失效</strong>
+            <small>请更新对应账号的 Session 或 Token；凭据验证成功后警告会自动解除。</small>
+          </span>
+        </div>
+      ) : null}
 
       <div className="filter-bar">
         <div className="search-box">
@@ -232,18 +270,42 @@ export function AccountsPage() {
           <div className="account-table-head" role="row">
             <span>账号</span><span>探测</span><span>倍率</span><span>优先级</span><span>自动化</span><span className="sr-only">操作</span>
           </div>
-          {accounts.map((account) => (
-            <article className={cx("account-row", account.last_failure_reason === "BALANCE" && "account-row-balance")} role="row" key={account.id}>
+          {accounts.map((account) => {
+            const sourceBaseURL = effectiveSourceBaseURL(account);
+            const sourceCredentialInvalid = account.source_type === "newapi" && account.source_credential_state === "invalid";
+            return (
+            <article className={cx("account-row", account.last_failure_reason === "BALANCE" && "account-row-balance", sourceCredentialInvalid && "account-row-source-auth-error")} role="row" key={account.id}>
               <div className="account-identity" role="cell">
                 <div className="account-name-line">
-                  <strong title={account.name}>{account.name}</strong>
-                  {!account.schedulable ? <Badge tone="warning">调度关闭</Badge> : null}
+                  {sourceBaseURL ? (
+                    <a className="account-source-link" href={sourceBaseURL} target="_blank" rel="noopener noreferrer" title={sourceBaseURL}>
+                      <strong title={account.name}>{account.name}</strong>
+                      <ExternalLink size={12} aria-hidden="true" />
+                    </a>
+                  ) : <strong title={account.name}>{account.name}</strong>}
+                  {account.managed_hold
+                    ? <Badge tone="warning">测活暂停</Badge>
+                    : !account.schedulable ? <Badge tone="neutral">手动关闭</Badge> : null}
+                  {sourceCredentialInvalid ? <Badge tone="danger">NewAPI 凭据失效</Badge> : null}
                 </div>
                 <span>{account.site_name} · {account.platform || account.account_type || "未知平台"} · #{account.remote_id}</span>
                 {account.groups.length ? <div className="account-groups">{account.groups.slice(0, 2).map((group) => <Badge key={group.id}>{group.name}</Badge>)}{account.groups.length > 2 ? <Badge>+{account.groups.length - 2}</Badge> : null}</div> : null}
+                <div
+                  className={cx("account-scheduling-control", account.managed_hold && "account-scheduling-managed")}
+                  title={account.managed_hold ? "调度意图为开启，当前因测活失败由系统暂停" : account.schedulable ? "调度已手动开启" : "调度已手动关闭，探测成功不会自动开启"}
+                >
+                  <span><Power size={13} />调度</span>
+                  <Switch
+                    checked={account.schedulable || account.managed_hold}
+                    onChange={(value) => void updateScheduling(account, value)}
+                    label="账号调度"
+                    disabled={busy.startsWith(account.id)}
+                  />
+                </div>
               </div>
               <div className="account-health" role="cell">
                 <HealthBadge state={account.health_state} />
+                <AccountUptime account={account} />
                 <small>{account.last_probe_latency_ms != null ? `${account.last_probe_latency_ms} ms` : formatDate(account.last_probe_at)}</small>
                 {account.consecutive_failures > 0 ? <small className="danger-text">连续失败 {account.consecutive_failures} 次</small> : null}
                 {account.last_failure_reason ? <small className="danger-text">{failureReasonLabel(account.last_failure_reason)}{account.last_failure_http_status ? ` · HTTP ${account.last_failure_http_status}` : ""}</small> : null}
@@ -271,16 +333,22 @@ export function AccountsPage() {
                 </IconButton>
                 <IconButton label="账号设置" onClick={() => setEditing(account)}><Pencil size={16} /></IconButton>
               </div>
-              {account.last_error ? <div className="account-error"><CircleAlert size={14} /><span title={account.last_error}>{account.last_error}</span></div> : null}
+              {sourceCredentialInvalid ? (
+                <div className="account-error account-source-auth-error">
+                  <ShieldAlert size={14} />
+                  <span title={account.last_error}>NewAPI Session 或 Token 已过期或无效，请更新源站凭据</span>
+                </div>
+              ) : account.last_error ? <div className="account-error"><CircleAlert size={14} /><span title={account.last_error}>{account.last_error}</span></div> : null}
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
 
       <AccountSettingsModal
         account={editing}
         onClose={() => setEditing(null)}
-        onSaved={(updated) => { replaceAccount(updated); setEditing(null); }}
+        onSaved={(updated) => { replaceAccount(updated); setEditing(null); void loadFilterOptions(); }}
       />
     </div>
   );
@@ -304,6 +372,40 @@ function HealthBadge({ state }: { state: HealthState }) {
   };
   const current = values[state] ?? values.unknown;
   return <Badge tone={current.tone}>{current.label}</Badge>;
+}
+
+function AccountUptime({ account }: { account: Account }) {
+  const successes = account.uptime_successes ?? 0;
+  const total = account.uptime_total ?? 0;
+  const windowSize = account.uptime_window_size ?? 60;
+  const percent = formatPercent(account.uptime_percent);
+  const range = account.uptime_window_started_at && account.uptime_window_ended_at
+    ? `，${formatDate(account.uptime_window_started_at)} 至 ${formatDate(account.uptime_window_ended_at)}`
+    : "";
+  const description = total > 0
+    ? `Uptime ${percent}，最近 ${total} 次探测中成功 ${successes} 次，窗口上限 ${windowSize} 次${range}`
+    : `Uptime 暂无样本，统计窗口上限 ${windowSize} 次`;
+  const results = [...(account.uptime_timeline ?? "")].reverse();
+  const emptyCount = Math.max(0, windowSize - results.length);
+  return (
+    <div className="account-uptime" title={description} aria-label={description}>
+      <div className="account-uptime-summary">
+        <span>Uptime</span>
+        <strong>{percent}</strong>
+        <small>{successes}/{total}</small>
+      </div>
+      <div className="account-uptime-timeline" aria-hidden="true">
+        {Array.from({ length: emptyCount }, (_, index) => <span className="uptime-empty" key={`empty-${index}`} />)}
+        {results.map((result, index) => (
+          <span
+            className={result === "S" ? "uptime-success" : "uptime-failed"}
+            title={result === "S" ? "成功" : "失败"}
+            key={`${result}-${index}`}
+          />
+        ))}
+      </div>
+    </div>
+  );
 }
 
 function failureReasonLabel(reason: FailureReason): string {
@@ -339,7 +441,11 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
   const { toast } = useToast();
 
   useEffect(() => {
-    setValues(account ? settingsFromAccount(account) : null);
+    if (account) {
+      setValues(settingsFromAccount(account));
+    } else {
+      setValues(null);
+    }
     setCredential("");
     setClearCredential(false);
     setGroups([]);
@@ -358,6 +464,16 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
 
   function update<K extends keyof AccountSettingsInput>(key: K, value: AccountSettingsInput[K]) {
     setValues((current) => current ? { ...current, [key]: value } : current);
+  }
+
+  function selectSourceType(sourceType: SourceType) {
+    setValues((current) => {
+      if (!current) return current;
+      const sourceBaseURL = sourceType === "newapi" && !current.source_base_url
+        ? account?.observed_source_base_url ?? null
+        : current.source_base_url;
+      return { ...current, source_type: sourceType, source_type_locked: true, source_base_url: sourceBaseURL };
+    });
   }
 
   async function save(event: FormEvent) {
@@ -396,7 +512,7 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
     }
     setLoadingGroups(true);
     try {
-      const sourceChanged = values.source_base_url !== (account.source_base_url ?? "") || values.source_user_id !== (account.source_user_id ?? null);
+      const sourceChanged = account.source_type !== "newapi" || values.source_base_url !== (effectiveSourceBaseURL(account) ?? "") || values.source_user_id !== (account.source_user_id ?? null);
       let result: SourceGroup[];
       if (credential.trim()) {
         result = await api<SourceGroup[]>(`/accounts/${account.id}/source-groups`, {
@@ -450,16 +566,16 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
               <Field label="探测间隔" hint="10 至 86400 秒"><NumberInput value={values.probe_interval_seconds} min={10} max={86400} onChange={(value) => update("probe_interval_seconds", value)} /></Field>
               <Field label="超时时间" hint="3 至 600 秒"><NumberInput value={values.probe_timeout_seconds} min={3} max={600} onChange={(value) => update("probe_timeout_seconds", value)} /></Field>
               <Field label="失败阈值" hint="达到后暂停调度"><NumberInput value={values.failure_threshold} min={1} max={100} onChange={(value) => update("failure_threshold", value)} /></Field>
-              <Field label="探测模型" hint="留空使用上游默认">
-				<Combobox
-				  value={values.probe_model ?? ""}
-				  onChange={(model) => update("probe_model", model || null)}
-				  options={models.map((model) => ({ value: model.id, label: model.display_name || model.id, description: model.display_name ? model.id : model.type }))}
-				  label="探测模型"
-				  placeholder="gpt-4.1-mini"
-				  maxLength={200}
-				/>
-			  </Field>
+              <Field label="探测模型" hint="OpenAI 默认 gpt-5.5；留空使用上游默认">
+                <Combobox
+                  value={values.probe_model ?? ""}
+                  onChange={(model) => update("probe_model", model || null)}
+                  options={models.map((model) => ({ value: model.id, label: model.display_name || model.id, description: model.display_name ? model.id : model.type }))}
+                  label="探测模型"
+                  placeholder={account.platform.trim().toLowerCase() === "openai" ? "gpt-5.5" : "选择或输入模型"}
+                  maxLength={200}
+                />
+              </Field>
             </div>
           </AutomationSection>
 
@@ -473,8 +589,8 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
             <div className="form-grid two">
               <Field label="倍率源类型">
                 <div className="segmented" role="group" aria-label="倍率源类型">
-                  <button type="button" className={values.source_type === "sub2api" ? "active" : ""} onClick={() => update("source_type", "sub2api")}>Sub2API</button>
-                  <button type="button" className={values.source_type === "newapi" ? "active" : ""} onClick={() => update("source_type", "newapi")}>NewAPI</button>
+                  <button type="button" className={values.source_type === "sub2api" ? "active" : ""} onClick={() => selectSourceType("sub2api")}>Sub2API</button>
+                  <button type="button" className={values.source_type === "newapi" ? "active" : ""} onClick={() => selectSourceType("newapi")}>NewAPI</button>
                 </div>
               </Field>
               <Field label="同步间隔" hint="30 秒至 7 天"><NumberInput value={values.rate_sync_interval_seconds} min={30} max={604800} onChange={(value) => update("rate_sync_interval_seconds", value)} /></Field>
@@ -482,7 +598,13 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
             {values.source_type === "newapi" ? (
               <div className="newapi-fields">
                 <div className="form-grid two">
-                  <Field label="NewAPI 地址" required><Input type="url" value={values.source_base_url ?? ""} placeholder="https://api.example.com" onChange={(event) => update("source_base_url", event.target.value || null)} /></Field>
+                  <Field
+                    label="NewAPI 地址"
+                    hint={!account.source_base_url && account.observed_source_base_url && values.source_base_url === account.observed_source_base_url ? "上游账号同步值" : account.source_base_url ? "手工覆盖值" : undefined}
+                    required
+                  >
+                    <Input type="url" value={values.source_base_url ?? ""} placeholder="https://api.example.com" onChange={(event) => update("source_base_url", event.target.value || null)} />
+                  </Field>
                   <Field label="用户 ID" hint="可选，用于 New-Api-User 请求头"><Input value={values.source_user_id ?? ""} onChange={(event) => update("source_user_id", event.target.value || null)} placeholder="123" /></Field>
                   <Field label="访问凭据" hint={account.source_credential_set ? "已保存；预览新地址时请重新填写" : "支持 Token、Bearer 或 Cookie"} required={!account.source_credential_set}>
                     <Input type="password" value={credential} onChange={(event) => setCredential(event.target.value)} placeholder={account.source_credential_set ? "保持不变" : "输入访问凭据"} autoComplete="new-password" disabled={clearCredential} />

@@ -140,6 +140,9 @@ func (s *Scheduler) execute(ctx context.Context, task scheduledTask) {
 		} else if err == nil {
 			_, err = s.app.runRateSync(ctx, work, "")
 		}
+		if err == nil && task.Kind == "probe" {
+			_, err = s.app.db.Exec(ctx, `UPDATE upstream_accounts SET work_lease_until=NULL WHERE id=$1`, task.ID)
+		}
 		if err != nil {
 			column := "next_probe_at"
 			intervalColumn := "probe_interval_seconds"

@@ -4,17 +4,16 @@ import {
   LayoutDashboard,
   Layers3,
   LogOut,
-  Menu,
   Moon,
   Server,
   Sun,
   UsersRound,
-  X,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import * as PopoverPrimitive from "@radix-ui/react-popover";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Link, NavLink } from "react-router-dom";
 import type { User } from "../types";
-import { cx, IconButton } from "./ui";
+import { cx } from "./ui";
 
 interface AppShellProps {
   user: User;
@@ -32,97 +31,150 @@ const commonLinks = [
   { to: "/events", label: "活动日志", icon: Activity },
 ];
 
+type DockItem = `nav:${string}` | "theme" | "account";
+
+function dockLabelStyle(label: string): CSSProperties {
+  return { "--dock-label-width": `${Array.from(label).length}em` } as CSSProperties;
+}
+
 export function AppShell({ user, dark, onToggleTheme, onLogout, children }: AppShellProps) {
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const location = useLocation();
+  const [expandedItem, setExpandedItem] = useState<DockItem | null>(null);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const collapseTimer = useRef<number | null>(null);
   const links = user.role === "admin"
     ? [...commonLinks, { to: "/users", label: "用户", icon: UsersRound }]
     : commonLinks;
+  const roleLabel = user.role === "admin" ? "管理员" : "用户";
 
-  useEffect(() => setMobileOpen(false), [location.pathname]);
+  const clearCollapseTimer = useCallback(() => {
+    if (collapseTimer.current !== null) {
+      window.clearTimeout(collapseTimer.current);
+      collapseTimer.current = null;
+    }
+  }, []);
 
-  const navigation = (
-    <nav className="nav-list" aria-label="主导航">
-      {links.map(({ to, label, icon: Icon, ...link }) => (
-        <NavLink
-          to={to}
-          end={"end" in link ? link.end : false}
-          className={({ isActive }) => cx("nav-link", isActive && "nav-link-active")}
-          key={to}
-        >
-          <Icon size={17} strokeWidth={1.8} />
-          <span>{label}</span>
-        </NavLink>
-      ))}
-    </nav>
-  );
+  const expandDockItem = useCallback((item: DockItem) => {
+    clearCollapseTimer();
+    setExpandedItem(item);
+  }, [clearCollapseTimer]);
+
+  const scheduleDockCollapse = useCallback((item: DockItem) => {
+    clearCollapseTimer();
+    collapseTimer.current = window.setTimeout(() => {
+      setExpandedItem((current) => current === item ? null : current);
+      collapseTimer.current = null;
+    }, 90);
+  }, [clearCollapseTimer]);
+
+  useEffect(() => clearCollapseTimer, [clearCollapseTimer]);
+
+  const dockInteractions = (item: DockItem) => ({
+    onPointerEnter: () => expandDockItem(item),
+    onPointerLeave: () => scheduleDockCollapse(item),
+    onFocus: () => expandDockItem(item),
+    onBlur: () => scheduleDockCollapse(item),
+  });
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <Brand />
-        <div className="nav-label">工作区</div>
-        {navigation}
-        <div className="sidebar-spacer" />
-        <div className="sidebar-user">
-          <div className="avatar">{user.email.slice(0, 1).toUpperCase()}</div>
-          <div className="sidebar-user-copy">
-            <strong title={user.email}>{user.email}</strong>
-            <span>{user.role === "admin" ? "管理员" : "用户"}</span>
-          </div>
-          <IconButton label="退出登录" onClick={onLogout}><LogOut size={16} /></IconButton>
-        </div>
-        <button className="theme-button" type="button" onClick={onToggleTheme}>
-          {dark ? <Sun size={16} /> : <Moon size={16} />}
-          <span>{dark ? "切换至浅色" : "切换至暗色"}</span>
-        </button>
-      </aside>
+      <header className="top-nav-shell">
+        <div className="top-nav">
+          <Brand />
+          <span className="top-nav-divider" aria-hidden="true" />
 
-      <header className="mobile-header">
-        <Brand compact />
-        <div className="mobile-header-actions">
-          <IconButton label={dark ? "切换至浅色" : "切换至暗色"} onClick={onToggleTheme}>
-            {dark ? <Sun size={17} /> : <Moon size={17} />}
-          </IconButton>
-          <IconButton label="打开导航" onClick={() => setMobileOpen(true)}><Menu size={19} /></IconButton>
+          <nav className="nav-list" aria-label="主导航">
+            {links.map(({ to, label, icon: Icon, ...link }) => {
+              const item = `nav:${to}` as const;
+              return (
+                <NavLink
+                  to={to}
+                  end={"end" in link ? link.end : false}
+                  className={({ isActive }) => cx("nav-link", isActive && "nav-link-active", expandedItem === item && "dock-item-expanded")}
+                  style={dockLabelStyle(label)}
+                  aria-label={label}
+                  title={label}
+                  key={to}
+                  {...dockInteractions(item)}
+                >
+                  <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
+                  <span className="nav-link-label">{label}</span>
+                </NavLink>
+              );
+            })}
+          </nav>
+
+          <span className="top-nav-divider" aria-hidden="true" />
+          <div className="top-nav-actions">
+            <button
+              className={cx("top-nav-action", expandedItem === "theme" && "dock-item-expanded")}
+              type="button"
+              style={dockLabelStyle(dark ? "浅色" : "暗色")}
+              aria-label={dark ? "切换至浅色" : "切换至暗色"}
+              title={dark ? "切换至浅色" : "切换至暗色"}
+              onClick={onToggleTheme}
+              {...dockInteractions("theme")}
+            >
+              {dark ? <Sun size={17} aria-hidden="true" /> : <Moon size={17} aria-hidden="true" />}
+              <span className="top-nav-action-label">{dark ? "浅色" : "暗色"}</span>
+            </button>
+
+            <PopoverPrimitive.Root
+              open={accountOpen}
+              onOpenChange={(open) => {
+                setAccountOpen(open);
+                if (open) expandDockItem("account");
+                else scheduleDockCollapse("account");
+              }}
+            >
+              <PopoverPrimitive.Trigger asChild>
+                <button
+                  className={cx("top-nav-account-trigger", (expandedItem === "account" || accountOpen) && "dock-item-expanded")}
+                  type="button"
+                  style={dockLabelStyle("账户")}
+                  aria-label={`账户：${user.email}，${roleLabel}`}
+                  title={`${user.email} · ${roleLabel}`}
+                  {...dockInteractions("account")}
+                >
+                  <span className="avatar" aria-hidden="true">{user.email.slice(0, 1).toUpperCase()}</span>
+                  <span className="top-nav-action-label">账户</span>
+                </button>
+              </PopoverPrimitive.Trigger>
+              <PopoverPrimitive.Portal>
+                <PopoverPrimitive.Content
+                  className="top-nav-account-menu"
+                  align="end"
+                  sideOffset={10}
+                  collisionPadding={12}
+                >
+                  <div className="top-nav-account-profile">
+                    <span className="avatar" aria-hidden="true">{user.email.slice(0, 1).toUpperCase()}</span>
+                    <span>
+                      <strong title={user.email}>{user.email}</strong>
+                      <small>{roleLabel}</small>
+                    </span>
+                  </div>
+                  <button className="top-nav-logout" type="button" onClick={onLogout}>
+                    <LogOut size={16} aria-hidden="true" />
+                    <span>退出登录</span>
+                  </button>
+                  <PopoverPrimitive.Arrow className="top-nav-account-arrow" width={12} height={6} />
+                </PopoverPrimitive.Content>
+              </PopoverPrimitive.Portal>
+            </PopoverPrimitive.Root>
+          </div>
         </div>
       </header>
 
       <main className="main-content">{children}</main>
-
-      {mobileOpen ? (
-        <div className="mobile-nav-layer" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setMobileOpen(false)}>
-          <aside className="mobile-nav" aria-label="移动导航">
-            <div className="mobile-nav-head">
-              <Brand />
-              <IconButton label="关闭导航" onClick={() => setMobileOpen(false)}><X size={18} /></IconButton>
-            </div>
-            <div className="nav-label">工作区</div>
-            {navigation}
-            <div className="sidebar-spacer" />
-            <div className="mobile-account">
-              <div className="avatar">{user.email.slice(0, 1).toUpperCase()}</div>
-              <div>
-                <strong>{user.email}</strong>
-                <span>{user.role === "admin" ? "管理员" : "用户"}</span>
-              </div>
-            </div>
-            <button className="theme-button" type="button" onClick={onLogout}>
-              <LogOut size={16} />
-              <span>退出登录</span>
-            </button>
-          </aside>
-        </div>
-      ) : null}
     </div>
   );
 }
 
-function Brand({ compact }: { compact?: boolean }) {
+function Brand() {
   return (
-    <div className={cx("brand", compact && "brand-compact")} aria-label="S2AM-GO">
+    <Link className="brand top-nav-brand" to="/" aria-label="S2AM-GO 总览" title="S2AM-GO">
       <span className="brand-mark"><span /></span>
       <span className="brand-name">S2AM<span>-GO</span></span>
-    </div>
+    </Link>
   );
 }

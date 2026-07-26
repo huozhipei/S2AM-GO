@@ -3,12 +3,20 @@ package app
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/langrenjh-alt/S2AM-GO/internal/upstream"
 )
 
 func (a *App) syncSite(ctx context.Context, siteID, ownerFilter, actorID, mode string) error {
+	var inventoryStartedAt time.Time
+	if err := a.db.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&inventoryStartedAt); err != nil {
+		return err
+	}
 	site, err := a.siteSecret(ctx, siteID, ownerFilter)
 	if err != nil {
 		return err
@@ -31,6 +39,11 @@ func (a *App) syncSite(ctx context.Context, siteID, ownerFilter, actorID, mode s
 		_ = a.audit(ctx, site.OwnerID, actorID, siteID, "", "inventory.sync", "failed", map[string]any{"error": err.Error(), "mode": mode})
 		return fmt.Errorf("库存同步失败：%w", err)
 	}
+	lockedSourceTypes, err := a.lockedAccountSourceTypes(requestCtx, siteID)
+	if err != nil {
+		return err
+	}
+	detectedSourceTypes := a.detectAccountSourceTypes(requestCtx, accounts, lockedSourceTypes)
 
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
@@ -63,15 +76,29 @@ func (a *App) syncSite(ctx context.Context, siteID, ownerFilter, actorID, mode s
 	}
 
 	remoteAccountIDs := make([]int64, 0, len(accounts))
-	for _, account := range accounts {
+	for accountIndex, account := range accounts {
 		localID := uuid.NewString()
+		detectedSourceType := detectedSourceTypes[accountIndex]
+		initialSourceType := detectedSourceType
+		if initialSourceType == "" {
+			initialSourceType = "sub2api"
+		}
+		var defaultProbeModel any
+		if strings.EqualFold(strings.TrimSpace(account.Platform), "openai") {
+			defaultProbeModel = "gpt-5.5"
+		}
 		err := tx.QueryRow(ctx, `
-			INSERT INTO upstream_accounts(id,site_id,remote_id,name,platform,account_type,remote_status,schedulable,priority,rate_multiplier,remote_updated_at,deleted_at,observed_at)
-			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,now())
+			INSERT INTO upstream_accounts(id,site_id,remote_id,name,platform,account_type,remote_status,schedulable,priority,rate_multiplier,remote_updated_at,observed_source_base_url,source_type,probe_model,deleted_at,observed_at)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL,now())
 			ON CONFLICT(site_id,remote_id) DO UPDATE SET name=excluded.name,platform=excluded.platform,account_type=excluded.account_type,
-			 remote_status=excluded.remote_status,schedulable=excluded.schedulable,priority=excluded.priority,rate_multiplier=excluded.rate_multiplier,
-			 remote_updated_at=excluded.remote_updated_at,deleted_at=NULL,observed_at=now(),updated_at=now()
-			RETURNING id`, localID, siteID, account.ID, account.Name, account.Platform, account.Type, statusText(account.Status), account.Schedulable, account.Priority, account.RateMultiplier, account.UpdatedAt).Scan(&localID)
+			 remote_status=excluded.remote_status,
+			 schedulable=CASE WHEN upstream_accounts.updated_at<=$17 THEN excluded.schedulable ELSE upstream_accounts.schedulable END,
+			 priority=excluded.priority,rate_multiplier=excluded.rate_multiplier,
+			 remote_updated_at=excluded.remote_updated_at,
+			 observed_source_base_url=CASE WHEN $15 THEN excluded.observed_source_base_url ELSE upstream_accounts.observed_source_base_url END,
+			 source_type=CASE WHEN NOT upstream_accounts.source_type_locked AND $16 THEN excluded.source_type ELSE upstream_accounts.source_type END,
+			 deleted_at=NULL,observed_at=now(),updated_at=now()
+			RETURNING id`, localID, siteID, account.ID, account.Name, account.Platform, account.Type, statusText(account.Status), account.Schedulable, account.Priority, account.RateMultiplier, account.UpdatedAt, account.ObservedSourceBaseURL, initialSourceType, defaultProbeModel, account.ObservedSourceBaseURLKnown, detectedSourceType != "", inventoryStartedAt).Scan(&localID)
 		if err != nil {
 			return err
 		}
@@ -114,4 +141,67 @@ func (a *App) syncSite(ctx context.Context, siteID, ownerFilter, actorID, mode s
 	_ = a.audit(ctx, site.OwnerID, actorID, siteID, "", "inventory.sync", "success", map[string]any{"accounts": len(accounts), "groups": len(groups), "mode": mode})
 	a.applyEnabledGroupRulesForSite(ctx, siteID)
 	return nil
+}
+
+func (a *App) lockedAccountSourceTypes(ctx context.Context, siteID string) (map[int64]string, error) {
+	rows, err := a.db.Query(ctx, `SELECT remote_id,source_type FROM upstream_accounts WHERE site_id=$1 AND source_type_locked`, siteID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[int64]string)
+	for rows.Next() {
+		var remoteID int64
+		var sourceType string
+		if err := rows.Scan(&remoteID, &sourceType); err != nil {
+			return nil, err
+		}
+		result[remoteID] = sourceType
+	}
+	return result, rows.Err()
+}
+
+func (a *App) detectAccountSourceTypes(ctx context.Context, accounts []upstream.Sub2Account, lockedSourceTypes map[int64]string) []string {
+	result := make([]string, len(accounts))
+	candidates := make(map[string][]int)
+	for index, account := range accounts {
+		if sourceType, locked := lockedSourceTypes[account.ID]; locked {
+			result[index] = sourceType
+			continue
+		}
+		if account.SourceTypeHint != "" {
+			result[index] = account.SourceTypeHint
+			continue
+		}
+		if upstream.IsNewAPISourceCandidate(account) {
+			candidates[*account.ObservedSourceBaseURL] = append(candidates[*account.ObservedSourceBaseURL], index)
+		}
+	}
+
+	semaphore := make(chan struct{}, 6)
+	var wait sync.WaitGroup
+	for sourceURL, indexes := range candidates {
+		sourceURL, indexes := sourceURL, indexes
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			select {
+			case semaphore <- struct{}{}:
+				defer func() { <-semaphore }()
+			case <-ctx.Done():
+				return
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			isNewAPI := upstream.ProbeNewAPISource(probeCtx, sourceURL, a.httpClient)
+			cancel()
+			if !isNewAPI {
+				return
+			}
+			for _, index := range indexes {
+				result[index] = "newapi"
+			}
+		}()
+	}
+	wait.Wait()
+	return result
 }

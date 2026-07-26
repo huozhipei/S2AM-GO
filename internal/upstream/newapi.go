@@ -136,6 +136,39 @@ func newAPIEndpointUnavailable(status int) bool {
 	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusGone || status == http.StatusNotImplemented
 }
 
+// IsNewAPIAuthenticationError reports only errors that strongly indicate an
+// expired or rejected NewAPI credential. Connectivity and response-shape
+// failures deliberately remain ordinary synchronization errors.
+func IsNewAPIAuthenticationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		if !strings.EqualFold(httpErr.System, "NewAPI") {
+			return false
+		}
+		if httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden {
+			return true
+		}
+		message += " " + strings.ToLower(httpErr.Detail)
+	}
+	for _, marker := range []string{
+		"session expired", "session invalid", "invalid session",
+		"token expired", "invalid token", "credential expired", "invalid credential", "credential is invalid",
+		"credential and configured new-api-user do not match",
+		"unauthorized", "authentication required", "login required", "not logged in",
+		"会话已过期", "会话失效", "登录已过期", "登录失效", "未登录", "请先登录",
+		"令牌已过期", "令牌无效", "凭据已过期", "凭据无效", "认证失败", "身份验证失败",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseNewAPIGroups(payload map[string]any, endpoint string) []NewAPIGroupRate {
 	data := object(payload["data"])
 	var candidate any

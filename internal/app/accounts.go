@@ -13,22 +13,43 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/langrenjh-alt/S2AM-GO/internal/health"
 	"github.com/langrenjh-alt/S2AM-GO/internal/upstream"
 )
 
-const accountSelect = `
+const accountUptimeWindowSize = 60
+
+var accountSelect = fmt.Sprintf(`
 	SELECT a.id,a.site_id,s.name,a.remote_id,a.name,a.platform,a.account_type,a.remote_status,a.schedulable,a.priority,a.rate_multiplier,
 	       a.health_enabled,a.probe_interval_seconds,a.probe_timeout_seconds,a.failure_threshold,a.probe_model,
-	       a.rate_sync_enabled,a.rate_sync_interval_seconds,a.source_type,a.source_base_url,(a.source_credential_ciphertext IS NOT NULL),
+	       a.rate_sync_enabled,a.rate_sync_interval_seconds,a.source_type,a.source_base_url,a.observed_source_base_url,a.source_type_locked,(a.source_credential_ciphertext IS NOT NULL),
+	       a.source_credential_state,a.source_credential_checked_at,
 	       a.source_user_id,a.source_group,a.recharge_ratio,a.source_rate_multiplier,a.source_rate_endpoint,
 	       a.priority_enabled,a.guard_enabled,a.guard_operator,a.guard_priority,a.guard_holding,
 	       a.health_state,a.consecutive_failures,a.managed_hold,a.last_probe_at,a.last_probe_latency_ms,a.last_success_at,a.last_failure_at,
 	       a.last_failure_reason,a.last_failure_http_status,a.last_rate_sync_at,a.last_error,
+	       COALESCE(uptime.successes,0),COALESCE(uptime.total,0),uptime.window_started_at,uptime.window_ended_at,
+	       COALESCE(uptime.timeline,''),
 	       COALESCE((SELECT jsonb_agg(jsonb_build_object('id',g.id,'remote_id',g.remote_id,'name',g.name,'rate_multiplier',g.rate_multiplier,'priority',m.group_priority) ORDER BY g.name)
 	                 FROM account_group_memberships m JOIN upstream_groups g ON g.id=m.group_id WHERE m.account_id=a.id AND g.deleted_at IS NULL),'[]'::jsonb)
-	FROM upstream_accounts a JOIN sites s ON s.id=a.site_id`
+	FROM upstream_accounts a
+	JOIN sites s ON s.id=a.site_id
+	LEFT JOIN LATERAL (
+		SELECT COUNT(*) FILTER (WHERE recent.success)::int AS successes,
+		       COUNT(*)::int AS total,
+		       MIN(recent.created_at) AS window_started_at,
+		       MAX(recent.created_at) AS window_ended_at,
+		       string_agg(CASE WHEN recent.success THEN 'S' ELSE 'F' END,'' ORDER BY recent.created_at DESC,recent.id DESC) AS timeline
+		FROM (
+			SELECT attempts.id,attempts.success,attempts.created_at
+			FROM probe_attempts attempts
+			WHERE attempts.account_id=a.id
+			ORDER BY attempts.created_at DESC,attempts.id DESC
+			LIMIT %d
+		) recent
+	) uptime ON true`, accountUptimeWindowSize)
 
 type rowScanner interface{ Scan(...any) error }
 
@@ -39,11 +60,14 @@ func scanAccount(row rowScanner) (Account, error) {
 		&account.ID, &account.SiteID, &account.SiteName, &account.RemoteID, &account.Name, &account.Platform, &account.AccountType, &account.RemoteStatus,
 		&account.Schedulable, &account.Priority, &account.RateMultiplier, &account.HealthEnabled, &account.ProbeIntervalSeconds, &account.ProbeTimeoutSeconds,
 		&account.FailureThreshold, &account.ProbeModel, &account.RateSyncEnabled, &account.RateSyncIntervalSeconds, &account.SourceType,
-		&account.SourceBaseURL, &account.SourceCredentialSet, &account.SourceUserID, &account.SourceGroup, &account.RechargeRatio,
+		&account.SourceBaseURL, &account.ObservedSourceBaseURL, &account.SourceTypeLocked, &account.SourceCredentialSet,
+		&account.SourceCredentialState, &account.SourceCredentialCheckedAt, &account.SourceUserID, &account.SourceGroup, &account.RechargeRatio,
 		&account.SourceRateMultiplier, &account.SourceRateEndpoint, &account.PriorityEnabled, &account.GuardEnabled, &account.GuardOperator,
 		&account.GuardPriority, &account.GuardHolding, &account.HealthState, &account.ConsecutiveFailures, &account.ManagedHold,
 		&account.LastProbeAt, &account.LastProbeLatencyMS, &account.LastSuccessAt, &account.LastFailureAt, &account.LastFailureReason,
-		&account.LastFailureHTTPStatus, &account.LastRateSyncAt, &account.LastError, &groups,
+		&account.LastFailureHTTPStatus, &account.LastRateSyncAt, &account.LastError,
+		&account.UptimeSuccesses, &account.UptimeTotal, &account.UptimeWindowStartedAt, &account.UptimeWindowEndedAt,
+		&account.UptimeTimeline, &groups,
 	)
 	if err != nil {
 		return Account{}, err
@@ -52,7 +76,17 @@ func scanAccount(row rowScanner) (Account, error) {
 	if len(groups) > 0 {
 		_ = json.Unmarshal(groups, &account.Groups)
 	}
+	account.UptimeWindowSize = accountUptimeWindowSize
+	account.UptimePercent = calculateUptimePercent(account.UptimeSuccesses, account.UptimeTotal)
 	return account, nil
+}
+
+func calculateUptimePercent(successes, total int) *float64 {
+	if total <= 0 {
+		return nil
+	}
+	percent := math.Round(float64(successes)*1000/float64(total)) / 10
+	return &percent
 }
 
 func (a *App) listAccounts(w http.ResponseWriter, r *http.Request) error {
@@ -149,7 +183,13 @@ func (a *App) accountFilterOptions(w http.ResponseWriter, r *http.Request) error
 	if err := groupRows.Err(); err != nil {
 		return err
 	}
-	writeData(w, http.StatusOK, map[string]any{"platforms": platforms, "groups": groups})
+	var invalidSourceCredentials int
+	if err := a.db.QueryRow(r.Context(), `
+		SELECT count(*) FROM upstream_accounts a JOIN sites s ON s.id=a.site_id
+		WHERE s.owner_id=$1 AND a.deleted_at IS NULL AND a.source_type='newapi' AND a.source_credential_state='invalid'`, identity.ID).Scan(&invalidSourceCredentials); err != nil {
+		return err
+	}
+	writeData(w, http.StatusOK, map[string]any{"platforms": platforms, "groups": groups, "invalid_source_credentials": invalidSourceCredentials})
 	return nil
 }
 
@@ -166,6 +206,7 @@ type accountSettingsInput struct {
 	RateSyncEnabled         bool    `json:"rate_sync_enabled"`
 	RateSyncIntervalSeconds int     `json:"rate_sync_interval_seconds"`
 	SourceType              string  `json:"source_type"`
+	SourceTypeLocked        bool    `json:"source_type_locked"`
 	SourceBaseURL           string  `json:"source_base_url"`
 	SourceCredential        string  `json:"source_credential"`
 	ClearSourceCredential   bool    `json:"clear_source_credential"`
@@ -256,15 +297,24 @@ func (a *App) updateAccountSettings(w http.ResponseWriter, r *http.Request) erro
 		UPDATE upstream_accounts a SET
 		 health_enabled=$3,probe_interval_seconds=$4,probe_timeout_seconds=$5,failure_threshold=$6,probe_model=NULLIF($7,''),
 		 rate_sync_enabled=$8,rate_sync_interval_seconds=$9,source_type=$10,
-		 source_base_url=CASE WHEN $10='sub2api' THEN NULL ELSE NULLIF($11,'') END,
-		 source_credential_ciphertext=CASE WHEN $10='sub2api' OR $13 THEN NULL WHEN $12<>'' THEN $12 ELSE source_credential_ciphertext END,
-		 source_user_id=CASE WHEN $10='sub2api' THEN NULL ELSE NULLIF($14,'') END,
-		 source_group=CASE WHEN $10='sub2api' THEN NULL ELSE NULLIF($15,'') END,recharge_ratio=$16,
-		 priority_enabled=$17,guard_enabled=$18,guard_operator=$19,guard_priority=$20,
+		 source_type_locked=source_type_locked OR $11 OR ($10='newapi' AND ($12<>'' OR $13<>'' OR $15<>'' OR $16<>'')),
+		 source_credential_state=CASE
+		   WHEN $10='sub2api' OR $14 OR source_type IS DISTINCT FROM $10 OR source_base_url IS DISTINCT FROM NULLIF($12,'') OR $13<>'' OR source_user_id IS DISTINCT FROM NULLIF($15,'') THEN 'unknown'
+		   ELSE source_credential_state
+		 END,
+		 source_credential_checked_at=CASE
+		   WHEN $10='sub2api' OR $14 OR source_type IS DISTINCT FROM $10 OR source_base_url IS DISTINCT FROM NULLIF($12,'') OR $13<>'' OR source_user_id IS DISTINCT FROM NULLIF($15,'') THEN NULL
+		   ELSE source_credential_checked_at
+		 END,
+		 source_base_url=CASE WHEN $10='sub2api' THEN NULL ELSE NULLIF($12,'') END,
+		 source_credential_ciphertext=CASE WHEN $10='sub2api' OR $14 THEN NULL WHEN $13<>'' THEN $13 ELSE source_credential_ciphertext END,
+		 source_user_id=CASE WHEN $10='sub2api' THEN NULL ELSE NULLIF($15,'') END,
+		 source_group=CASE WHEN $10='sub2api' THEN NULL ELSE NULLIF($16,'') END,recharge_ratio=$17,
+		 priority_enabled=$18,guard_enabled=$19,guard_operator=$20,guard_priority=$21,
 		 next_probe_at=LEAST(next_probe_at,now()),next_rate_sync_at=LEAST(next_rate_sync_at,now()),updated_at=now()
 		FROM sites s WHERE a.id=$1 AND a.site_id=s.id AND s.owner_id=$2 AND a.deleted_at IS NULL`,
 		accountID, identity.ID, input.HealthEnabled, input.ProbeIntervalSeconds, input.ProbeTimeoutSeconds, input.FailureThreshold, input.ProbeModel,
-		input.RateSyncEnabled, input.RateSyncIntervalSeconds, input.SourceType, input.SourceBaseURL, credentialCiphertext, input.ClearSourceCredential,
+		input.RateSyncEnabled, input.RateSyncIntervalSeconds, input.SourceType, input.SourceTypeLocked, input.SourceBaseURL, credentialCiphertext, input.ClearSourceCredential,
 		input.SourceUserID, input.SourceGroup, input.RechargeRatio, input.PriorityEnabled, input.GuardEnabled, input.GuardOperator, input.GuardPriority)
 	if err != nil {
 		return err
@@ -324,7 +374,42 @@ type probeOutcome struct {
 	Restored      bool                  `json:"restored"`
 }
 
+type probeControlToken struct {
+	Sequence             int64
+	SchedulingGeneration int64
+}
+
+type probeControlState struct {
+	Schedulable          bool
+	ManagedHold          bool
+	ConsecutiveFailures  int
+	FailureThreshold     int
+	AppliedSequence      int64
+	SchedulingGeneration int64
+}
+
+func (state probeControlState) accepts(token probeControlToken) bool {
+	return state.SchedulingGeneration == token.SchedulingGeneration && token.Sequence > state.AppliedSequence
+}
+
+func (a *App) beginProbe(ctx context.Context, accountID string) (probeControlToken, error) {
+	var token probeControlToken
+	err := a.db.QueryRow(ctx, `
+		UPDATE upstream_accounts SET probe_sequence=probe_sequence+1
+		WHERE id=$1 AND deleted_at IS NULL
+		RETURNING probe_sequence,scheduling_generation`, accountID).Scan(&token.Sequence, &token.SchedulingGeneration)
+	return token, err
+}
+
+func newProbePersistenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), accountSchedulingOperationTimeout)
+}
+
 func (a *App) runProbe(ctx context.Context, work AccountWork, kind, actorID string) (probeOutcome, error) {
+	token, err := a.beginProbe(ctx, work.ID)
+	if err != nil {
+		return probeOutcome{}, err
+	}
 	client, err := a.clientForWork(work)
 	if err != nil {
 		return probeOutcome{}, err
@@ -366,52 +451,6 @@ func (a *App) runProbe(ctx context.Context, work AccountWork, kind, actorID stri
 		outcome.HTTPStatus = classification.HTTPStatus
 	}
 	now := time.Now()
-	if result.Success {
-		if work.ManagedHold {
-			remote, getErr := client.GetAccount(ctx, work.RemoteID)
-			if getErr != nil {
-				return outcome, getErr
-			}
-			if !remote.Schedulable {
-				remote, getErr = client.SetSchedulable(ctx, work.RemoteID, true)
-				if getErr != nil {
-					return outcome, getErr
-				}
-			}
-			if !remote.Schedulable {
-				return outcome, errors.New("Sub2API did not restore account scheduling")
-			}
-			outcome.Restored = true
-		}
-		_, err = a.db.Exec(ctx, `UPDATE upstream_accounts SET health_state='healthy',consecutive_failures=0,managed_hold=false,schedulable=CASE WHEN managed_hold THEN true ELSE schedulable END,last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,last_failure_reason=NULL,last_failure_http_status=NULL,last_error=NULL,next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',work_lease_until=NULL,updated_at=now() WHERE id=$1`, work.ID, now, latency)
-	} else {
-		failureReason := string(classification.Reason)
-		var failureHTTPStatus any
-		if classification.HTTPStatus != nil {
-			failureHTTPStatus = *classification.HTTPStatus
-		}
-		var failures int
-		err = a.db.QueryRow(ctx, `UPDATE upstream_accounts SET consecutive_failures=consecutive_failures+1,health_state='failing',last_probe_at=$2,last_probe_latency_ms=$3,last_failure_at=$2,last_error=$4,last_failure_reason=$5,last_failure_http_status=$6,next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',work_lease_until=NULL,updated_at=now() WHERE id=$1 RETURNING consecutive_failures`, work.ID, now, latency, result.Message, failureReason, failureHTTPStatus).Scan(&failures)
-		if err == nil && failures >= work.FailureThreshold && !work.ManagedHold {
-			remote, getErr := client.GetAccount(ctx, work.RemoteID)
-			if getErr != nil {
-				result.Message += "; could not read remote scheduling state: " + getErr.Error()
-			} else if remote.Schedulable {
-				remote, getErr = client.SetSchedulable(ctx, work.RemoteID, false)
-				if getErr != nil {
-					result.Message += "; failed to pause scheduling: " + getErr.Error()
-				} else if remote.Schedulable {
-					result.Message += "; Sub2API did not persist the paused state"
-				} else {
-					outcome.Paused = true
-					_, err = a.db.Exec(ctx, `UPDATE upstream_accounts SET health_state='paused',managed_hold=true,schedulable=false,last_error=$2,updated_at=now() WHERE id=$1`, work.ID, result.Message)
-				}
-			}
-		}
-	}
-	if err != nil {
-		return outcome, err
-	}
 	var failureReason any
 	var failureHTTPStatus any
 	if classification != nil {
@@ -420,17 +459,208 @@ func (a *App) runProbe(ctx context.Context, work AccountWork, kind, actorID stri
 			failureHTTPStatus = *classification.HTTPStatus
 		}
 	}
-	_, logErr := a.db.Exec(ctx, `INSERT INTO probe_attempts(id,owner_id,site_id,account_id,kind,success,latency_ms,model,message,failure_reason,http_status) VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),$9,$10,$11)`, uuid.NewString(), work.OwnerID, work.SiteID, work.ID, kind, result.Success, latency, model, result.Message, failureReason, failureHTTPStatus)
-	if logErr != nil {
-		return outcome, logErr
+	persistenceCtx, cancelPersistence := newProbePersistenceContext(ctx)
+	defer cancelPersistence()
+	// A completed model probe is durable before any local state transition or
+	// remote scheduling side effect. Control-plane failures must not erase an
+	// otherwise deterministic uptime sample.
+	_, err = a.db.Exec(persistenceCtx, `INSERT INTO probe_attempts(id,owner_id,site_id,account_id,kind,success,latency_ms,model,message,failure_reason,http_status) VALUES($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),$9,$10,$11)`, uuid.NewString(), work.OwnerID, work.SiteID, work.ID, kind, result.Success, latency, model, result.Message, failureReason, failureHTTPStatus)
+	if err != nil {
+		return outcome, err
 	}
+
+	controlSkipped := false
+	var controlWarning error
+	err = a.withAccountSchedulingLock(persistenceCtx, work.ID, func(connection *pgxpool.Conn) error {
+		ctx := persistenceCtx
+		var state probeControlState
+		if loadErr := connection.QueryRow(ctx, `
+			SELECT schedulable,managed_hold,consecutive_failures,failure_threshold,applied_probe_sequence,scheduling_generation
+			FROM upstream_accounts WHERE id=$1 AND deleted_at IS NULL`, work.ID).Scan(
+			&state.Schedulable, &state.ManagedHold, &state.ConsecutiveFailures, &state.FailureThreshold,
+			&state.AppliedSequence, &state.SchedulingGeneration,
+		); loadErr != nil {
+			return loadErr
+		}
+		if !state.accepts(token) {
+			controlSkipped = true
+			_, updateErr := connection.Exec(ctx, `
+				UPDATE upstream_accounts
+				SET next_probe_at=GREATEST(next_probe_at,$2::timestamptz+probe_interval_seconds*interval '1 second')
+				WHERE id=$1 AND deleted_at IS NULL`, work.ID, now)
+			return updateErr
+		}
+
+		if result.Success {
+			if !state.ManagedHold {
+				command, updateErr := connection.Exec(ctx, `
+					UPDATE upstream_accounts SET
+					 health_state='healthy',consecutive_failures=0,last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,
+					 last_failure_reason=NULL,last_failure_http_status=NULL,last_error=NULL,
+					 next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',applied_probe_sequence=$4,updated_at=now()
+					WHERE id=$1 AND deleted_at IS NULL AND applied_probe_sequence<$4 AND scheduling_generation=$5`,
+					work.ID, now, latency, token.Sequence, token.SchedulingGeneration)
+				if updateErr != nil {
+					return updateErr
+				}
+				if command.RowsAffected() == 0 {
+					return errors.New("probe result became stale while recording success")
+				}
+				return nil
+			}
+
+			command, updateErr := connection.Exec(ctx, `
+				UPDATE upstream_accounts SET
+				 consecutive_failures=0,last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,
+				 last_failure_reason=NULL,last_failure_http_status=NULL,
+				 next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',applied_probe_sequence=$4,updated_at=now()
+				WHERE id=$1 AND managed_hold AND deleted_at IS NULL AND applied_probe_sequence<$4 AND scheduling_generation=$5`,
+				work.ID, now, latency, token.Sequence, token.SchedulingGeneration)
+			if updateErr != nil {
+				return updateErr
+			}
+			if command.RowsAffected() == 0 {
+				return errors.New("managed hold disappeared while recording recovery probe")
+			}
+
+			remote, recoveryErr := client.GetAccount(ctx, work.RemoteID)
+			if recoveryErr == nil && !remote.Schedulable {
+				remote, recoveryErr = client.SetSchedulable(ctx, work.RemoteID, true)
+			}
+			if recoveryErr == nil && !remote.Schedulable {
+				recoveryErr = errors.New("Sub2API did not restore account scheduling")
+			}
+			if recoveryErr != nil {
+				result.Message = appendProbeControlError(result.Message, "failed to restore scheduling", recoveryErr)
+				command, updateErr := connection.Exec(ctx, `
+					UPDATE upstream_accounts SET
+					 health_state=CASE WHEN schedulable THEN 'failing' ELSE 'paused' END,
+					 consecutive_failures=0,last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,
+					 last_failure_reason=NULL,last_failure_http_status=NULL,last_error=$4,
+					 next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',updated_at=now()
+					WHERE id=$1 AND managed_hold AND applied_probe_sequence=$5 AND scheduling_generation=$6`,
+					work.ID, now, latency, result.Message, token.Sequence, token.SchedulingGeneration)
+				if updateErr != nil {
+					return errors.Join(recoveryErr, updateErr)
+				}
+				if command.RowsAffected() == 0 {
+					return errors.Join(recoveryErr, errors.New("managed hold disappeared while recording recovery failure"))
+				}
+				return recoveryErr
+			}
+
+			command, updateErr = connection.Exec(ctx, `
+				UPDATE upstream_accounts SET
+				 health_state='healthy',consecutive_failures=0,managed_hold=false,schedulable=true,
+				 last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,last_failure_reason=NULL,last_failure_http_status=NULL,last_error=NULL,
+				 next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',updated_at=now()
+				WHERE id=$1 AND managed_hold AND applied_probe_sequence=$4 AND scheduling_generation=$5`,
+				work.ID, now, latency, token.Sequence, token.SchedulingGeneration)
+			if updateErr != nil {
+				return updateErr
+			}
+			if command.RowsAffected() == 0 {
+				return errors.New("managed hold disappeared while completing recovery")
+			}
+			outcome.Restored = true
+			return nil
+		}
+
+		thresholdReached := state.ConsecutiveFailures+1 >= state.FailureThreshold
+		claimManagedHold := state.ManagedHold
+		if !state.ManagedHold && state.Schedulable && thresholdReached {
+			remote, getErr := client.GetAccount(ctx, work.RemoteID)
+			if getErr != nil {
+				controlWarning = getErr
+				result.Message = appendProbeControlError(result.Message, "could not read remote scheduling state", getErr)
+			} else if remote.Schedulable {
+				claimManagedHold = true
+			} else {
+				state.Schedulable = false
+			}
+		}
+
+		command, updateErr := connection.Exec(ctx, `
+			UPDATE upstream_accounts SET
+			 consecutive_failures=consecutive_failures+1,
+			 managed_hold=$7,
+			 schedulable=$8,
+			 health_state=CASE WHEN $7 AND managed_hold AND health_state='paused' THEN 'paused' ELSE 'failing' END,
+			 last_probe_at=$2,last_probe_latency_ms=$3,last_failure_at=$2,last_error=$4,last_failure_reason=$5,last_failure_http_status=$6,
+			 next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',applied_probe_sequence=$9,updated_at=now()
+			WHERE id=$1 AND deleted_at IS NULL AND applied_probe_sequence<$9 AND scheduling_generation=$10`,
+			work.ID, now, latency, result.Message, failureReason, failureHTTPStatus, claimManagedHold, state.Schedulable,
+			token.Sequence, token.SchedulingGeneration)
+		if updateErr != nil {
+			return updateErr
+		}
+		if command.RowsAffected() == 0 {
+			return errors.New("probe result became stale while recording failure")
+		}
+		if !claimManagedHold {
+			return nil
+		}
+
+		remote, getErr := client.GetAccount(ctx, work.RemoteID)
+		if getErr != nil {
+			controlWarning = getErr
+			result.Message = appendProbeControlError(result.Message, "could not read remote scheduling state", getErr)
+			_, updateErr = connection.Exec(ctx, `UPDATE upstream_accounts SET last_error=$2,updated_at=now() WHERE id=$1 AND managed_hold AND applied_probe_sequence=$3 AND scheduling_generation=$4`, work.ID, result.Message, token.Sequence, token.SchedulingGeneration)
+			return updateErr
+		}
+		if remote.Schedulable {
+			remote, getErr = client.SetSchedulable(ctx, work.RemoteID, false)
+			if getErr != nil {
+				controlWarning = getErr
+				result.Message = appendProbeControlError(result.Message, "failed to pause scheduling", getErr)
+				_, updateErr = connection.Exec(ctx, `UPDATE upstream_accounts SET last_error=$2,updated_at=now() WHERE id=$1 AND managed_hold AND applied_probe_sequence=$3 AND scheduling_generation=$4`, work.ID, result.Message, token.Sequence, token.SchedulingGeneration)
+				return updateErr
+			}
+		}
+		if remote.Schedulable {
+			controlWarning = errors.New("Sub2API did not persist the paused state")
+			result.Message = appendProbeControlError(result.Message, "failed to pause scheduling", controlWarning)
+			_, updateErr = connection.Exec(ctx, `UPDATE upstream_accounts SET last_error=$2,updated_at=now() WHERE id=$1 AND managed_hold AND applied_probe_sequence=$3 AND scheduling_generation=$4`, work.ID, result.Message, token.Sequence, token.SchedulingGeneration)
+			return updateErr
+		}
+		command, updateErr = connection.Exec(ctx, `UPDATE upstream_accounts SET health_state='paused',schedulable=false,last_error=$2,updated_at=now() WHERE id=$1 AND managed_hold AND applied_probe_sequence=$3 AND scheduling_generation=$4`, work.ID, result.Message, token.Sequence, token.SchedulingGeneration)
+		if updateErr != nil {
+			return updateErr
+		}
+		if command.RowsAffected() == 0 {
+			return errors.New("managed hold disappeared while completing pause")
+		}
+		outcome.Paused = true
+		return nil
+	})
 	outcome.Message = result.Message
 	status := "success"
 	if !result.Success {
 		status = "failed"
 	}
-	_ = a.audit(ctx, work.OwnerID, actorID, work.SiteID, work.ID, "account.probe", status, map[string]any{"latency_ms": latency, "failure_reason": failureReason, "http_status": failureHTTPStatus, "paused": outcome.Paused, "restored": outcome.Restored, "kind": kind})
-	return outcome, nil
+	if controlSkipped {
+		status = "skipped"
+	}
+	auditDetail := map[string]any{"latency_ms": latency, "failure_reason": failureReason, "http_status": failureHTTPStatus, "paused": outcome.Paused, "restored": outcome.Restored, "kind": kind, "state_applied": !controlSkipped, "probe_sequence": token.Sequence}
+	if controlWarning != nil {
+		auditDetail["control_warning"] = truncateError(controlWarning)
+	}
+	if err != nil {
+		auditDetail["control_error"] = truncateError(err)
+	}
+	_ = a.audit(persistenceCtx, work.OwnerID, actorID, work.SiteID, work.ID, "account.probe", status, auditDetail)
+	return outcome, err
+}
+
+func appendProbeControlError(message, operation string, err error) string {
+	if message != "" {
+		message += "; "
+	}
+	message += operation + ": " + err.Error()
+	if len(message) > 1000 {
+		return message[:1000]
+	}
+	return message
 }
 
 func (a *App) probeAccountHandler(w http.ResponseWriter, r *http.Request) error {
@@ -523,6 +753,7 @@ func (a *App) runRateSync(ctx context.Context, work AccountWork, actorID string)
 		}
 		newClient, err := upstream.NewNewAPIClient(*work.SourceBaseURL, credential, userID, a.httpClient)
 		if err != nil {
+			a.recordRateFailure(ctx, work, err)
 			return outcome, err
 		}
 		rate, err := newClient.ResolveRate(timeoutCtx, group)
@@ -547,7 +778,14 @@ func (a *App) runRateSync(ctx context.Context, work AccountWork, actorID string)
 		a.recordRateFailure(ctx, work, err)
 		return outcome, err
 	}
-	_, err = a.db.Exec(ctx, `UPDATE upstream_accounts SET rate_multiplier=$2,source_rate_multiplier=$3,source_rate_endpoint=$4,last_rate_sync_at=now(),next_rate_sync_at=now()+rate_sync_interval_seconds*interval '1 second',last_error=NULL,work_lease_until=NULL,updated_at=now() WHERE id=$1`, work.ID, outcome.EffectiveRate, outcome.SourceRate, outcome.Endpoint)
+	isNewAPI := work.SourceType == "newapi"
+	_, err = a.db.Exec(ctx, `
+		UPDATE upstream_accounts SET
+		 rate_multiplier=$2,source_rate_multiplier=$3,source_rate_endpoint=$4,last_rate_sync_at=now(),
+		 source_credential_state=CASE WHEN $5 THEN 'valid' ELSE source_credential_state END,
+		 source_credential_checked_at=CASE WHEN $5 THEN now() ELSE source_credential_checked_at END,
+		 next_rate_sync_at=now()+rate_sync_interval_seconds*interval '1 second',last_error=NULL,work_lease_until=NULL,updated_at=now()
+		WHERE id=$1`, work.ID, outcome.EffectiveRate, outcome.SourceRate, outcome.Endpoint, isNewAPI)
 	if err != nil {
 		return outcome, err
 	}
@@ -562,7 +800,14 @@ func (a *App) recordRateFailure(ctx context.Context, work AccountWork, err error
 	if len(message) > 1000 {
 		message = message[:1000]
 	}
-	_, _ = a.db.Exec(ctx, `UPDATE upstream_accounts SET last_error=$2,next_rate_sync_at=now()+rate_sync_interval_seconds*interval '1 second',work_lease_until=NULL,updated_at=now() WHERE id=$1`, work.ID, message)
+	credentialInvalid := work.SourceType == "newapi" && upstream.IsNewAPIAuthenticationError(err)
+	_, _ = a.db.Exec(ctx, `
+		UPDATE upstream_accounts SET
+		 last_error=$2,
+		 source_credential_state=CASE WHEN $3 THEN 'invalid' ELSE source_credential_state END,
+		 source_credential_checked_at=CASE WHEN $3 THEN now() ELSE source_credential_checked_at END,
+		 next_rate_sync_at=now()+rate_sync_interval_seconds*interval '1 second',work_lease_until=NULL,updated_at=now()
+		WHERE id=$1`, work.ID, message, credentialInvalid)
 	_ = a.audit(ctx, work.OwnerID, "", work.SiteID, work.ID, "account.rate_sync", "failed", map[string]any{"error": message})
 }
 
@@ -578,6 +823,9 @@ func (a *App) rateSyncAccountHandler(w http.ResponseWriter, r *http.Request) err
 	}
 	outcome, err := a.runRateSync(r.Context(), work, identity.ID)
 	if err != nil {
+		if work.SourceType == "newapi" && upstream.IsNewAPIAuthenticationError(err) {
+			return newAPICredentialInvalidError()
+		}
 		return &apiError{Status: http.StatusUnprocessableEntity, Code: "RATE_SYNC_FAILED", Message: err.Error()}
 	}
 	account, _ := a.getAccount(r.Context(), accountID, identity.ID)
@@ -608,14 +856,23 @@ func (a *App) listSourceGroups(w http.ResponseWriter, r *http.Request) error {
 	}
 	client, err := upstream.NewNewAPIClient(*work.SourceBaseURL, credential, userID, a.httpClient)
 	if err != nil {
+		if upstream.IsNewAPIAuthenticationError(err) {
+			a.setSourceCredentialState(r.Context(), work.ID, "invalid")
+			return newAPICredentialInvalidError()
+		}
 		return err
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	rates, err := client.ListGroupRates(ctx)
 	if err != nil {
+		if upstream.IsNewAPIAuthenticationError(err) {
+			a.setSourceCredentialState(r.Context(), work.ID, "invalid")
+			return newAPICredentialInvalidError()
+		}
 		return &apiError{Status: http.StatusUnprocessableEntity, Code: "SOURCE_GROUPS_FAILED", Message: err.Error()}
 	}
+	a.setSourceCredentialState(r.Context(), work.ID, "valid")
 	writeData(w, http.StatusOK, rates)
 	return nil
 }
@@ -645,16 +902,34 @@ func (a *App) previewSourceGroups(w http.ResponseWriter, r *http.Request) error 
 	}
 	client, err := upstream.NewNewAPIClient(input.SourceBaseURL, input.SourceCredential, input.SourceUserID, a.httpClient)
 	if err != nil {
+		if upstream.IsNewAPIAuthenticationError(err) {
+			return newAPICredentialInvalidError()
+		}
 		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_SOURCE", Message: err.Error()}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	rates, err := client.ListGroupRates(ctx)
 	if err != nil {
+		if upstream.IsNewAPIAuthenticationError(err) {
+			return newAPICredentialInvalidError()
+		}
 		return &apiError{Status: http.StatusUnprocessableEntity, Code: "SOURCE_GROUPS_FAILED", Message: err.Error()}
 	}
 	writeData(w, http.StatusOK, rates)
 	return nil
+}
+
+func (a *App) setSourceCredentialState(ctx context.Context, accountID, state string) {
+	_, _ = a.db.Exec(ctx, `UPDATE upstream_accounts SET source_credential_state=$2,source_credential_checked_at=now(),updated_at=now() WHERE id=$1`, accountID, state)
+}
+
+func newAPICredentialInvalidError() *apiError {
+	return &apiError{
+		Status:  http.StatusUnprocessableEntity,
+		Code:    "NEWAPI_CREDENTIAL_INVALID",
+		Message: "NewAPI Session 或 Token 已过期或无效，请更新源站凭据",
+	}
 }
 
 func isFinite(value float64) bool { return !math.IsNaN(value) && !math.IsInf(value, 0) }

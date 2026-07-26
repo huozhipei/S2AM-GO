@@ -44,8 +44,17 @@ export function formatRate(value?: number): string {
   return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 6 }).format(value)}x`;
 }
 
+export function formatPercent(value?: number | null): string {
+  if (value == null || !Number.isFinite(value)) return "-";
+  return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 }).format(value)}%`;
+}
+
 export function compactNumber(value: number): string {
   return new Intl.NumberFormat("zh-CN", { notation: value >= 10_000 ? "compact" : "standard" }).format(value);
+}
+
+export function effectiveSourceBaseURL(account: Account): string | null {
+  return account.source_base_url ?? account.observed_source_base_url ?? null;
 }
 
 export function settingsFromAccount(account: Account): AccountSettingsInput {
@@ -58,6 +67,7 @@ export function settingsFromAccount(account: Account): AccountSettingsInput {
     rate_sync_enabled: account.rate_sync_enabled,
     rate_sync_interval_seconds: account.rate_sync_interval_seconds,
     source_type: account.source_type,
+    source_type_locked: account.source_type_locked,
     source_base_url: account.source_base_url ?? null,
     source_user_id: account.source_user_id ?? null,
     source_group: account.source_group ?? null,

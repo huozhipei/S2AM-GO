@@ -262,17 +262,90 @@ function Invoke-AppAPI {
         -Body $Body -Headers $Headers -ExpectedStatus $ExpectedStatus
 }
 
+function Start-AppProbeRequest {
+    param(
+        [Parameter(Mandatory = $true)]$Session,
+        [Parameter(Mandatory = $true)][string]$AccountID
+    )
+    $Request = [Net.Http.HttpRequestMessage]::new(
+        [Net.Http.HttpMethod]::Post,
+        [Uri]"$script:AppBaseUrl/api/v1/accounts/$AccountID/probe"
+    )
+    $CSRFToken = Get-CSRFToken -Session $Session -BaseUrl $script:AppBaseUrl
+    if (-not $Request.Headers.TryAddWithoutValidation("X-CSRF-Token", $CSRFToken)) {
+        $Request.Dispose()
+        throw "could not add CSRF header to asynchronous probe request"
+    }
+    return [PSCustomObject]@{
+        Request = $Request
+        Future  = $Session.Client.SendAsync($Request)
+    }
+}
+
+function Receive-AppProbeRequest {
+    param([Parameter(Mandatory = $true)]$Pending)
+    try {
+        $Response = $Pending.Future.GetAwaiter().GetResult()
+        try {
+            $Status = [int]$Response.StatusCode
+            $Raw = $Response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            if ($Status -ne 200) {
+                throw "asynchronous account probe returned HTTP $Status; body=$Raw"
+            }
+            return ($Raw | ConvertFrom-Json)
+        }
+        finally {
+            $Response.Dispose()
+        }
+    }
+    finally {
+        $Pending.Request.Dispose()
+    }
+}
+
+function Get-FakeProbeRequestCount {
+    param(
+        [Parameter(Mandatory = $true)]$Session,
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][int64]$RemoteID
+    )
+    $Stats = (Invoke-HTTPJSON -Session $Session -Method GET -Url "$BaseUrl/control/stats").JSON
+    $Property = $Stats.probe_requests.PSObject.Properties[[string]$RemoteID]
+    if ($null -eq $Property) {
+        return 0
+    }
+    return [int]$Property.Value
+}
+
+function Wait-FakeProbeRequestCount {
+    param(
+        [Parameter(Mandatory = $true)]$Session,
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][int64]$RemoteID,
+        [Parameter(Mandatory = $true)][int]$Minimum
+    )
+    $Deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([DateTime]::UtcNow -lt $Deadline) {
+        if ((Get-FakeProbeRequestCount -Session $Session -BaseUrl $BaseUrl -RemoteID $RemoteID) -ge $Minimum) {
+            return
+        }
+        Start-Sleep -Milliseconds 25
+    }
+    throw "timed out waiting for fake probe request $Minimum for remote account $RemoteID"
+}
+
 function New-AccountSettings {
     param([hashtable]$Overrides = @{})
     $Settings = [ordered]@{
         health_enabled            = $false
-        probe_interval_seconds    = 10
-        probe_timeout_seconds     = 3
+        probe_interval_seconds    = 30
+        probe_timeout_seconds     = 7
         failure_threshold         = 2
         probe_model               = "test-model"
         rate_sync_enabled         = $false
         rate_sync_interval_seconds = 30
         source_type               = "sub2api"
+        source_type_locked        = $false
         source_base_url           = ""
         source_credential         = ""
         clear_source_credential   = $false
@@ -462,10 +535,57 @@ try {
     $MissingCSRF = Invoke-HTTPJSON -Session $AdminSession -Method POST -Url "$script:AppBaseUrl/api/v1/sites/$SiteID/sync" -ExpectedStatus @(403)
     Assert-Equal "CSRF_INVALID" $MissingCSRF.JSON.error.code "unsafe requests without a CSRF token must be rejected"
     Assert-Equal 2 ([int]$CreatedSite.JSON.data.account_count) "site creation must synchronize both fixture accounts"
-    $Accounts = Get-AppAccounts -Session $AdminSession
+    $AccountInventoryResponse = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/accounts"
+	Assert-True (-not $AccountInventoryResponse.Raw.Contains("qa-export-secret-never-return")) "account API must not return exported API keys"
+	Assert-True (-not $AccountInventoryResponse.Raw.Contains('"api_key"')) "account API must not expose credential fields"
+	$Accounts = @($AccountInventoryResponse.JSON.data)
     Assert-Count 2 $Accounts "administrator inventory"
-    $Account101 = Get-AccountByRemoteID $Accounts 101
-    $Account102 = Get-AccountByRemoteID $Accounts 102
+	$Account101 = Get-AccountByRemoteID $Accounts 101
+	$Account102 = Get-AccountByRemoteID $Accounts 102
+	Assert-Equal "https://source.example.test/v1" ([string]$Account101.observed_source_base_url) "export fallback observed source URL"
+	Assert-Equal "$MockBaseUrl/newapi/v1" ([string]$Account102.observed_source_base_url) "OpenAI account observed NewAPI URL"
+	Assert-Equal "sub2api" ([string]$Account101.source_type) "unclassified account source default"
+	Assert-Equal "newapi" ([string]$Account102.source_type) "NewAPI source auto classification"
+	Assert-True (-not [bool]$Account102.source_type_locked) "automatically classified source must remain unlocked"
+	Assert-Equal 30 ([int]$Account102.probe_interval_seconds) "default probe interval"
+	Assert-Equal 7 ([int]$Account102.probe_timeout_seconds) "default probe timeout"
+	Assert-Equal 2 ([int]$Account102.failure_threshold) "default failure threshold"
+	Assert-Equal "gpt-5.5" ([string]$Account102.probe_model) "OpenAI default probe model"
+	Assert-Equal 30 ([int]$Account102.rate_sync_interval_seconds) "default rate synchronization interval"
+	$ObservedStats = (Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/control/stats").JSON
+	Assert-True ([int]$ObservedStats.export_requests -gt 0) "omitted list credentials must use the account export fallback"
+
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ export_available = $false })
+	[void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/sync")
+	$Account101 = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 101
+	Assert-Equal "https://source.example.test/v1" ([string]$Account101.observed_source_base_url) "missing export endpoint must preserve the previous observation"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ export_available = $true; export_credentials_null = $true })
+	[void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/sync")
+	$Account101 = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 101
+	Assert-True ($null -eq $Account101.observed_source_base_url) "explicit null exported credentials must clear the previous observation"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ export_credentials_null = $false })
+	[void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/sync")
+	$Account101 = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 101
+	Assert-Equal "https://source.example.test/v1" ([string]$Account101.observed_source_base_url) "valid exported credentials must restore the observation"
+	Assert-True ($null -eq $Account101.uptime_percent) "account without probes must have null uptime"
+	Assert-Equal 0 ([int]$Account101.uptime_successes) "account without probes uptime successes"
+	Assert-Equal 0 ([int]$Account101.uptime_total) "account without probes uptime total"
+	Assert-Equal 60 ([int]$Account101.uptime_window_size) "account uptime sample window"
+	Assert-Equal "" ([string]$Account101.uptime_timeline) "account without probes uptime timeline"
+	$UptimeWindowSQL = @"
+INSERT INTO probe_attempts(id,owner_id,site_id,account_id,kind,success,latency_ms,model,message,created_at)
+SELECT ('00000000-0000-4000-8000-' || lpad(sample::text,12,'0'))::uuid,
+       '$($Setup.JSON.data.id)','$SiteID','$($Account102.id)','scheduled',sample > 1,1,'uptime-window','fixture',
+	   now() - (61-sample)*interval '1 minute'
+FROM generate_series(1,61) sample;
+"@
+	Invoke-PsqlCommand -ConnectionUrl $AppDatabaseUrl -Sql $UptimeWindowSQL
+	$Account102 = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 102
+	Assert-Equal 60 ([int]$Account102.uptime_successes) "uptime must only include successful probes in the recent window"
+	Assert-Equal 60 ([int]$Account102.uptime_total) "uptime must cap the recent sample window"
+	Assert-Near 100 ([double]$Account102.uptime_percent) "uptime must exclude the oldest probe outside the window"
+	Assert-Equal 60 ([string]$Account102.uptime_timeline).Length "uptime timeline must use the recent sample window"
+	Assert-Equal ([string]::new('S', 60)) ([string]$Account102.uptime_timeline) "uptime timeline compact status order"
 
     Write-Step "checking legacy PostgreSQL audit export"
     Stop-QAProcess -Process $AppProcess
@@ -499,6 +619,19 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     Assert-Equal "Claude primary" $MigratedEvents[0].account_name "legacy account name snapshot"
     Assert-True ([bool]$MigratedEvents[0].detail.migrated) "legacy event detail"
     Assert-Equal $LegacyCreatedAt ([DateTime]::Parse($MigratedEvents[0].created_at).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")) "legacy event timestamp"
+
+    Write-Step "checking manual scheduling ownership"
+    $ManualOff = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/scheduling" -Body @{ schedulable = $false }
+    Assert-True (-not [bool]$ManualOff.JSON.data.schedulable) "manual scheduling off must persist"
+    Assert-True (-not [bool]$ManualOff.JSON.data.managed_hold) "manual scheduling off must not create a managed hold"
+    [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true })
+    $ManualOffProbe = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+    Assert-True ([bool]$ManualOffProbe.JSON.data.result.success) "manual-off account probe must still run"
+    Assert-True (-not [bool]$ManualOffProbe.JSON.data.account.schedulable) "successful probe must not restore a manually disabled account"
+    Assert-True (-not [bool]$ManualOffProbe.JSON.data.account.managed_hold) "manual-off account must remain outside managed recovery"
+    $ManualOn = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/scheduling" -Body @{ schedulable = $true }
+    Assert-True ([bool]$ManualOn.JSON.data.schedulable) "manual scheduling on must persist"
+    Assert-True (-not [bool]$ManualOn.JSON.data.managed_hold) "manual scheduling on must clear managed hold ownership"
 
     Write-Step "checking failure pause and success restore"
     $HealthSettings = New-AccountSettings @{ health_enabled = $true; failure_threshold = 2 }
@@ -539,6 +672,148 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     $RecoveredHTTPStatus = $Recovered.JSON.data.account.PSObject.Properties["last_failure_http_status"]
     Assert-True ($null -eq $RecoveredReason -or $null -eq $RecoveredReason.Value) "successful probe must clear the failure classification"
     Assert-True ($null -eq $RecoveredHTTPStatus -or $null -eq $RecoveredHTTPStatus.Value) "successful probe must clear the failure HTTP status"
+	Assert-Equal 2 ([int]$Recovered.JSON.data.account.uptime_successes) "recovered account uptime successes"
+	Assert-Equal 4 ([int]$Recovered.JSON.data.account.uptime_total) "recovered account uptime total"
+	Assert-Near 50 ([double]$Recovered.JSON.data.account.uptime_percent) "recovered account uptime percent"
+	Assert-Equal 60 ([int]$Recovered.JSON.data.account.uptime_window_size) "recovered account uptime sample window"
+	Assert-True (-not [string]::IsNullOrWhiteSpace([string]$Recovered.JSON.data.account.uptime_window_started_at)) "uptime window start"
+	Assert-True (-not [string]::IsNullOrWhiteSpace([string]$Recovered.JSON.data.account.uptime_window_ended_at)) "uptime window end"
+	Assert-Equal "SFFS" ([string]$Recovered.JSON.data.account.uptime_timeline) "recovered account compact uptime timeline"
+
+	Write-Step "checking stale scheduling mirrors and probe ordering"
+	$ImmediateHoldSettings = New-AccountSettings @{ health_enabled = $true; failure_threshold = 1 }
+	[void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $ImmediateHoldSettings)
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{
+		probe_success = $false
+		probe_delay_ms = 0
+		schedulable = $false
+	})
+	Invoke-PsqlCommand -ConnectionUrl $AppDatabaseUrl -Sql "UPDATE upstream_accounts SET schedulable=true,managed_hold=false,consecutive_failures=0,health_state='healthy' WHERE id='$($Account101.id)'"
+	$StaleMirrorFailure = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True (-not [bool]$StaleMirrorFailure.JSON.data.account.schedulable) "remote manual-off state must repair a stale local scheduling mirror"
+	Assert-True (-not [bool]$StaleMirrorFailure.JSON.data.account.managed_hold) "an already disabled remote account must not become a managed hold"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true })
+	$StaleMirrorSuccess = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True (-not [bool]$StaleMirrorSuccess.JSON.data.result.restored) "success must not restore a remote account S2AM-GO did not pause"
+	Assert-True (-not [bool]$StaleMirrorSuccess.JSON.data.account.schedulable) "unowned remote manual-off state must survive a successful probe"
+	[void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/scheduling" -Body @{ schedulable = $true })
+
+	$ManualRaceStartCount = Get-FakeProbeRequestCount -Session $ControlSession -BaseUrl $MockBaseUrl -RemoteID 101
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $false; probe_delay_ms = 1200 })
+	$ProbeBeforeManualIntent = Start-AppProbeRequest -Session $AdminSession -AccountID $Account101.id
+	Wait-FakeProbeRequestCount -Session $ControlSession -BaseUrl $MockBaseUrl -RemoteID 101 -Minimum ($ManualRaceStartCount + 1)
+	$ManualOffDuringProbe = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/scheduling" -Body @{ schedulable = $false }
+	Assert-True (-not [bool]$ManualOffDuringProbe.JSON.data.schedulable) "manual scheduling intent during a probe"
+	$StaleAfterManualIntent = Receive-AppProbeRequest -Pending $ProbeBeforeManualIntent
+	Assert-True (-not [bool]$StaleAfterManualIntent.data.result.success) "delayed probe fixture result"
+	Assert-True (-not [bool]$StaleAfterManualIntent.data.account.schedulable) "probe predating manual intent must not re-enable scheduling"
+	Assert-True (-not [bool]$StaleAfterManualIntent.data.account.managed_hold) "probe predating manual intent must not claim recovery ownership"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true; probe_delay_ms = 0 })
+	[void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/scheduling" -Body @{ schedulable = $true })
+
+	$OrderingStartCount = Get-FakeProbeRequestCount -Session $ControlSession -BaseUrl $MockBaseUrl -RemoteID 101
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $false; probe_delay_ms = 1200 })
+	$OlderProbe = Start-AppProbeRequest -Session $AdminSession -AccountID $Account101.id
+	Wait-FakeProbeRequestCount -Session $ControlSession -BaseUrl $MockBaseUrl -RemoteID 101 -Minimum ($OrderingStartCount + 1)
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true; probe_delay_ms = 0 })
+	$NewerProbe = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$NewerProbe.JSON.data.result.success) "newer probe must complete first"
+	$OlderProbeResult = Receive-AppProbeRequest -Pending $OlderProbe
+	Assert-True (-not [bool]$OlderProbeResult.data.result.success) "older delayed probe fixture result"
+	$OrderedAccount = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 101
+	Assert-Equal "healthy" $OrderedAccount.health_state "older delayed failure must not overwrite newer success"
+	Assert-Equal 0 ([int]$OrderedAccount.consecutive_failures) "older delayed failure must not increment the newer state"
+	Assert-True ([bool]$OrderedAccount.schedulable) "older delayed failure must not pause scheduling"
+	Assert-True (-not [bool]$OrderedAccount.managed_hold) "older delayed failure must not create recovery ownership"
+	[void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $HealthSettings)
+
+	Write-Step "checking managed hold fault recovery"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $false })
+	$FaultFirstFailure = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True (-not [bool]$FaultFirstFailure.JSON.data.result.success) "fault setup probe must fail deterministically"
+	Invoke-PsqlCommand -ConnectionUrl $AppDatabaseUrl -Sql "ALTER TABLE upstream_accounts ADD CONSTRAINT qa_reject_managed_hold CHECK (NOT managed_hold)"
+	$BeforeClaimFailureSamples = [int](Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT count(*) FROM probe_attempts WHERE account_id='$($Account101.id)'")
+	$ClaimFailure = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe" -ExpectedStatus @(422)
+	Assert-Equal "PROBE_FAILED" $ClaimFailure.JSON.error.code "injected managed hold claim failure"
+	$AfterClaimFailureSamples = [int](Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT count(*) FROM probe_attempts WHERE account_id='$($Account101.id)'")
+	Assert-Equal ($BeforeClaimFailureSamples + 1) $AfterClaimFailureSamples "probe sample must survive managed hold claim SQL failure"
+	$ClaimRejectedAccount = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 101
+	Assert-True (-not [bool]$ClaimRejectedAccount.managed_hold) "failed ownership claim must not call itself managed"
+	Assert-True ([bool]$ClaimRejectedAccount.schedulable) "failed ownership claim must preserve local scheduling intent"
+	$RemoteAfterClaimFailure = Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/api/v1/admin/accounts/101" -Headers @{ "x-api-key" = "test-admin-key" }
+	Assert-True ([bool]$RemoteAfterClaimFailure.JSON.data.schedulable) "remote pause must not happen before ownership is durable"
+	Invoke-PsqlCommand -ConnectionUrl $AppDatabaseUrl -Sql "ALTER TABLE upstream_accounts DROP CONSTRAINT qa_reject_managed_hold"
+	$ClaimRetry = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$ClaimRetry.JSON.data.result.paused) "managed hold claim must be retryable after SQL recovery"
+	Assert-True ([bool]$ClaimRetry.JSON.data.account.managed_hold) "retried managed hold claim"
+	Assert-Equal "paused" $ClaimRetry.JSON.data.account.health_state "retried pause health state"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true })
+	$ClaimRecovery = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$ClaimRecovery.JSON.data.result.restored) "fault setup managed pause recovery"
+
+	$ImmediateHoldSettings = New-AccountSettings @{ health_enabled = $true; failure_threshold = 1 }
+	[void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $ImmediateHoldSettings)
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $false; scheduling_failure = $true })
+	$PauseControlFailure = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True (-not [bool]$PauseControlFailure.JSON.data.result.paused) "failed remote pause must remain pending"
+	Assert-True ([bool]$PauseControlFailure.JSON.data.account.managed_hold) "remote pause failure must retain durable ownership"
+	Assert-True ([bool]$PauseControlFailure.JSON.data.account.schedulable) "remote pause failure keeps the last confirmed scheduling state"
+	Assert-Equal "failing" $PauseControlFailure.JSON.data.account.health_state "remote pause failure pending state"
+	$RemoteAfterPauseFailure = Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/api/v1/admin/accounts/101" -Headers @{ "x-api-key" = "test-admin-key" }
+	Assert-True ([bool]$RemoteAfterPauseFailure.JSON.data.schedulable) "failed remote pause must leave upstream scheduling unchanged"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ scheduling_failure = $false })
+	$PauseControlRetry = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$PauseControlRetry.JSON.data.result.paused) "pending remote pause must retry on the next failure"
+	Assert-True (-not [bool]$PauseControlRetry.JSON.data.account.schedulable) "retried remote pause scheduling state"
+	Assert-Equal "paused" $PauseControlRetry.JSON.data.account.health_state "retried remote pause health state"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true })
+	$PauseControlRecovery = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$PauseControlRecovery.JSON.data.result.restored) "remote pause fault setup recovery"
+
+	Invoke-PsqlCommand -ConnectionUrl $AppDatabaseUrl -Sql "ALTER TABLE upstream_accounts ADD CONSTRAINT qa_reject_managed_pause CHECK (NOT managed_hold OR schedulable)"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $false })
+	$BeforeFinalizeFailureSamples = [int](Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT count(*) FROM probe_attempts WHERE account_id='$($Account101.id)'")
+	$FinalizeFailure = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe" -ExpectedStatus @(422)
+	Assert-Equal "PROBE_FAILED" $FinalizeFailure.JSON.error.code "injected managed pause finalization failure"
+	$AfterFinalizeFailureSamples = [int](Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT count(*) FROM probe_attempts WHERE account_id='$($Account101.id)'")
+	Assert-Equal ($BeforeFinalizeFailureSamples + 1) $AfterFinalizeFailureSamples "probe sample must survive pause finalization SQL failure"
+	$PendingPause = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 101
+	Assert-True ([bool]$PendingPause.managed_hold) "ownership must remain durable after remote pause"
+	Assert-True ([bool]$PendingPause.schedulable) "pending pause keeps the last confirmed local scheduling state"
+	Assert-Equal "failing" $PendingPause.health_state "managed failing state represents a pending pause"
+	$RemoteAfterFinalizeFailure = Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/api/v1/admin/accounts/101" -Headers @{ "x-api-key" = "test-admin-key" }
+	Assert-True (-not [bool]$RemoteAfterFinalizeFailure.JSON.data.schedulable) "remote pause must already be applied before finalization failure"
+	Invoke-PsqlCommand -ConnectionUrl $AppDatabaseUrl -Sql "ALTER TABLE upstream_accounts DROP CONSTRAINT qa_reject_managed_pause"
+	$FinalizeRetry = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$FinalizeRetry.JSON.data.result.paused) "pending managed pause must finalize on the next failed probe"
+	Assert-True ([bool]$FinalizeRetry.JSON.data.account.managed_hold) "finalized pause ownership"
+	Assert-True (-not [bool]$FinalizeRetry.JSON.data.account.schedulable) "finalized managed pause scheduling state"
+	Assert-Equal "paused" $FinalizeRetry.JSON.data.account.health_state "finalized managed pause health state"
+	$RepeatedPausedFailure = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$RepeatedPausedFailure.JSON.data.account.managed_hold) "repeated failure must retain managed ownership"
+	Assert-True (-not [bool]$RepeatedPausedFailure.JSON.data.account.schedulable) "repeated failure must retain remote pause"
+	Assert-Equal "paused" $RepeatedPausedFailure.JSON.data.account.health_state "repeated failure must remain paused"
+
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true; scheduling_failure = $true })
+	$BeforeRecoveryFailureSamples = [int](Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT count(*) FROM probe_attempts WHERE account_id='$($Account101.id)'")
+	$RecoveryFailure = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe" -ExpectedStatus @(422)
+	Assert-Equal "PROBE_FAILED" $RecoveryFailure.JSON.error.code "injected remote recovery failure"
+	$AfterRecoveryFailureSamples = [int](Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT count(*) FROM probe_attempts WHERE account_id='$($Account101.id)'")
+	Assert-Equal ($BeforeRecoveryFailureSamples + 1) $AfterRecoveryFailureSamples "successful model probe must survive remote recovery failure"
+	$PendingRecovery = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 101
+	Assert-True ([bool]$PendingRecovery.managed_hold) "remote recovery failure must retain managed ownership"
+	Assert-True (-not [bool]$PendingRecovery.schedulable) "remote recovery failure must retain the confirmed pause"
+	Assert-Equal "paused" $PendingRecovery.health_state "remote recovery failure health state"
+	Assert-True ([string]$PendingRecovery.uptime_timeline -like "S*") "successful probe must appear in uptime after remote recovery failure"
+	$RemoteAfterRecoveryFailure = Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/api/v1/admin/accounts/101" -Headers @{ "x-api-key" = "test-admin-key" }
+	Assert-True (-not [bool]$RemoteAfterRecoveryFailure.JSON.data.schedulable) "failed remote recovery must leave upstream paused"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ scheduling_failure = $false })
+	$RecoveryRetry = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$RecoveryRetry.JSON.data.result.success) "recovery retry deterministic result"
+	Assert-True ([bool]$RecoveryRetry.JSON.data.result.restored) "managed recovery must retry after upstream recovers"
+	Assert-True ([bool]$RecoveryRetry.JSON.data.account.schedulable) "recovery retry scheduling state"
+	Assert-True (-not [bool]$RecoveryRetry.JSON.data.account.managed_hold) "recovery retry clears ownership"
+	Assert-Equal "healthy" $RecoveryRetry.JSON.data.account.health_state "recovery retry health state"
 
     Write-Step "checking Sub2API and NewAPI rate synchronization"
     $Sub2Settings = New-AccountSettings @{
@@ -562,6 +837,17 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     Assert-Count 1 $DirectItems "root-level NewAPI groups response"
     Assert-Equal "direct" $DirectItems[0].group "root-level NewAPI group name"
     Assert-Near 0.4 ([double]$DirectItems[0].rate) "root-level NewAPI group ratio"
+
+    $ManualSourceSettings = New-AccountSettings @{
+        source_type = "sub2api"
+        source_type_locked = $true
+        probe_model = "gpt-5.5"
+    }
+    [void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account102.id)/settings" -Body $ManualSourceSettings)
+    [void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/sync")
+    $Account102 = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 102
+    Assert-Equal "sub2api" ([string]$Account102.source_type) "manual source type must survive automatic classification"
+    Assert-True ([bool]$Account102.source_type_locked) "manual source type must be locked"
 
     $MissingGroupSettings = New-AccountSettings @{
         rate_sync_enabled = $true
@@ -590,6 +876,33 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     Assert-Near 0.055 ([double]$NewAPIRate.JSON.data.result.source_rate) "NewAPI source rate"
     Assert-Near 0.05 ([double]$NewAPIRate.JSON.data.result.effective_rate) "NewAPI recharge conversion"
     Assert-Near 0.05 ([double]$NewAPIRate.JSON.data.account.rate_multiplier) "NewAPI rate write-back"
+	Assert-Equal "valid" ([string]$NewAPIRate.JSON.data.account.source_credential_state) "successful NewAPI sync credential state"
+	Assert-True (-not [string]::IsNullOrWhiteSpace([string]$NewAPIRate.JSON.data.account.source_credential_checked_at)) "successful NewAPI credential check timestamp"
+
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/102" -Body @{ newapi_auth_valid = $false })
+	$ExpiredNewAPI = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account102.id)/rate-sync" -ExpectedStatus @(422)
+	Assert-Equal "NEWAPI_CREDENTIAL_INVALID" $ExpiredNewAPI.JSON.error.code "expired NewAPI session error code"
+	$ExpiredNewAPIAccount = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 102
+	Assert-Equal "invalid" ([string]$ExpiredNewAPIAccount.source_credential_state) "expired NewAPI session persisted state"
+	Assert-True (-not [string]::IsNullOrWhiteSpace([string]$ExpiredNewAPIAccount.source_credential_checked_at)) "expired NewAPI credential check timestamp"
+	$ExpiredNewAPIFilters = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/accounts/filter-options"
+	Assert-Equal 1 ([int]$ExpiredNewAPIFilters.JSON.data.invalid_source_credentials) "tenant-level invalid NewAPI credential count"
+	$ExpiredNewAPIRaw = $ExpiredNewAPIAccount | ConvertTo-Json -Compress -Depth 20
+	Assert-True (-not $ExpiredNewAPIRaw.Contains("test-newapi-key")) "credential state response must not expose the NewAPI credential"
+
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/102" -Body @{ newapi_auth_valid = $true })
+	$RecoveredNewAPI = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account102.id)/rate-sync"
+	Assert-Equal "valid" ([string]$RecoveredNewAPI.JSON.data.account.source_credential_state) "recovered NewAPI credential state"
+	$RecoveredNewAPIFilters = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/accounts/filter-options"
+	Assert-Equal 0 ([int]$RecoveredNewAPIFilters.JSON.data.invalid_source_credentials) "recovered NewAPI credential count"
+	$RecoveredNewAPIError = $RecoveredNewAPI.JSON.data.account.PSObject.Properties["last_error"]
+	Assert-True ($null -eq $RecoveredNewAPIError -or $null -eq $RecoveredNewAPIError.Value) "successful NewAPI sync clears the credential error"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/102" -Body @{ export_credentials_null = $false })
+	[void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/sync")
+	$Account102 = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 102
+	Assert-Equal "$MockBaseUrl/newapi" ([string]$Account102.source_base_url) "inventory sync must preserve the user-configured source URL"
+	Assert-Equal "$MockBaseUrl/newapi/v1" ([string]$Account102.observed_source_base_url) "observed source URL must remain independent from the user-configured source URL"
+	Assert-True ([bool]$Account102.source_type_locked) "configured NewAPI source must remain operator locked"
 
     Write-Step "checking global rate ordering and group-rate protection"
     $Sub2PrioritySettings = New-AccountSettings @{
