@@ -86,6 +86,70 @@ func TestSub2ClientAccountUsageCredentialsExtractsOnlyRequiredFields(t *testing.
 	}
 }
 
+func TestSub2ClientAccountUsageCredentialsMapsCurrentSingleAccountExport(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/admin/accounts/data" || r.URL.Query().Get("ids") != "17" {
+			t.Errorf("request = %s", r.URL.String())
+		}
+		// Current Sub2API DataAccount intentionally has no id/account_id field.
+		writeSub2Envelope(t, w, map[string]any{"accounts": []map[string]any{{
+			"name": "current export", "platform": "openai", "type": "apikey",
+			"credentials": map[string]any{"provider": map[string]any{"serialized": `{"config":{"baseUrl":"https://usage.example/v1","apiKey":"secret-17"}}`}},
+		}}})
+	}, "")
+	defer server.Close()
+
+	credentials, err := client.AccountUsageCredentials(context.Background(), []int64{17})
+	if err != nil {
+		t.Fatalf("AccountUsageCredentials: %v", err)
+	}
+	if len(credentials) != 1 || credentials[17].BaseURL != "https://usage.example/v1" || credentials[17].APIKey != "secret-17" {
+		t.Fatalf("credentials = %#v", credentials)
+	}
+}
+
+func TestSub2ClientAccountUsageBalanceUsesPassiveAdminSnapshot(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/admin/accounts/7/usage" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if r.URL.Query().Get("source") != "passive" {
+			t.Errorf("query = %q", r.URL.RawQuery)
+		}
+		writeSub2Envelope(t, w, map[string]any{
+			"five_hour": map[string]any{"utilization": 25},
+		})
+	}, "")
+	defer server.Close()
+
+	result, err := client.AccountUsageBalance(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("AccountUsageBalance: %v", err)
+	}
+	if result.Status != "ok" || result.Provider != "sub2api-admin" || result.PlanName != "5h" || result.Endpoint != "/accounts/7/usage" || result.Unit != "%" {
+		t.Fatalf("result = %#v", result)
+	}
+	if result.Remaining == nil || *result.Remaining != 75 || result.Used == nil || *result.Used != 25 || result.Total == nil || *result.Total != 100 {
+		t.Fatalf("quota = %#v", result)
+	}
+}
+
+func TestParseSub2APIUsageBalanceRequestQuotaAndCredits(t *testing.T) {
+	requestResult, ok := parseSub2APIUsageBalance(map[string]any{
+		"seven_day": map[string]any{"utilization": 40, "used_requests": 8, "limit_requests": 20},
+	})
+	if !ok || requestResult.Unit != "req" || requestResult.Remaining == nil || *requestResult.Remaining != 12 || requestResult.Used == nil || *requestResult.Used != 8 || requestResult.Total == nil || *requestResult.Total != 20 {
+		t.Fatalf("request result = %#v, ok = %t", requestResult, ok)
+	}
+
+	creditResult, ok := parseSub2APIUsageBalance(map[string]any{"ai_credits": []any{
+		map[string]any{"amount": 3.5}, map[string]any{"amount": "2.25"},
+	}})
+	if !ok || creditResult.Unit != "credits" || creditResult.Remaining == nil || *creditResult.Remaining != 5.75 {
+		t.Fatalf("credit result = %#v, ok = %t", creditResult, ok)
+	}
+}
+
 func TestNewAPIClientBalanceFallsBackAndConvertsQuota(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer token" || r.Header.Get("New-Api-User") != "9" {

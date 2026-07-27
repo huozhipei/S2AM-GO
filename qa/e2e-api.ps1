@@ -555,6 +555,22 @@ try {
 	$ObservedStats = (Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/control/stats").JSON
 	Assert-True ([int]$ObservedStats.export_requests -gt 0) "omitted list credentials must use the account export fallback"
 
+	Write-Step "checking Sub2API account balance through the admin usage snapshot"
+	$BalanceResponse = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/balances" -Body @{
+		account_ids = @([string]$Account101.id)
+	}
+	$BalanceRows = @($BalanceResponse.JSON.data)
+	Assert-Count 1 $BalanceRows "account balance result"
+	Assert-Equal "ok" ([string]$BalanceRows[0].status) "Sub2API account balance status"
+	Assert-Equal "sub2api-admin" ([string]$BalanceRows[0].provider) "Sub2API account balance provider"
+	Assert-Equal "5h" ([string]$BalanceRows[0].plan_name) "Sub2API account balance window"
+	Assert-Near 75 ([double]$BalanceRows[0].remaining) "Sub2API account remaining percentage"
+	Assert-Near 25 ([double]$BalanceRows[0].used) "Sub2API account used percentage"
+	Assert-Near 100 ([double]$BalanceRows[0].total) "Sub2API account total percentage"
+	Assert-Equal "%" ([string]$BalanceRows[0].unit) "Sub2API account balance unit"
+	Assert-True (-not $BalanceResponse.Raw.Contains("test-admin-key")) "balance API must not expose the site admin key"
+	Assert-True (-not $BalanceResponse.Raw.Contains("qa-export-secret-never-return")) "balance API must not expose account credentials"
+
 	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ export_available = $false })
 	[void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/sync")
 	$Account101 = Get-AccountByRemoteID (Get-AppAccounts -Session $AdminSession) 101

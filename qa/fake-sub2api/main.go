@@ -193,7 +193,12 @@ func (s *state) exportAccountData(w http.ResponseWriter, r *http.Request) {
 		if s.exportCredentialsNull[accountID] {
 			credentials = nil
 		}
-		items = append(items, map[string]any{"account_id": strconv.FormatInt(accountID, 10), "credentials": credentials})
+		// Match the current Sub2API DataAccount export shape: selected account
+		// IDs are intentionally not included in each exported row.
+		items = append(items, map[string]any{
+			"name": s.accounts[accountID].Name, "platform": s.accounts[accountID].Platform,
+			"type": s.accounts[accountID].Type, "credentials": credentials,
+		})
 	}
 	write(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{
 		"type": "s2api.accounts", "version": 1, "accounts": items,
@@ -236,6 +241,14 @@ func (s *state) accountRoute(w http.ResponseWriter, r *http.Request, path string
 		return
 	}
 	switch parts[2] {
+	case "usage":
+		if r.Method != http.MethodGet || r.URL.Query().Get("source") != "passive" {
+			write(w, http.StatusBadRequest, map[string]any{"code": 400, "message": "passive usage required"})
+			return
+		}
+		write(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{
+			"five_hour": map[string]any{"utilization": 25},
+		}})
 	case "schedulable":
 		if s.schedulingFailures[id] {
 			write(w, http.StatusServiceUnavailable, map[string]any{"code": 503, "message": "simulated scheduling update failure"})

@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -65,6 +66,12 @@ func (c *Sub2Client) AccountUsageCredentials(ctx context.Context, accountIDs []i
 		if err != nil {
 			return nil, err
 		}
+		// Current Sub2API exports intentionally omit account IDs. A one-account
+		// export is still unambiguous and is the compatibility path used by the
+		// balance query.
+		if end-start == 1 && len(items) == 1 && items[0].ID == 0 {
+			items[0].ID = requested[start]
+		}
 		for _, item := range items {
 			if _, ok := seen[item.ID]; !ok || item.Credentials == nil {
 				continue
@@ -78,31 +85,175 @@ func (c *Sub2Client) AccountUsageCredentials(ctx context.Context, accountIDs []i
 }
 
 func parseAccountUsageCredential(raw json.RawMessage) (AccountUsageCredential, bool) {
-	var root map[string]any
+	var root any
 	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
 		return AccountUsageCredential{}, false
 	}
-	scopes := []map[string]any{root}
-	for _, key := range []string{"auth", "auth_info", "api", "token", "tokens", "new_api", "newApi", "new_api_auth", "newApiAuth", "provider", "config"} {
-		if nested, ok := root[key].(map[string]any); ok {
-			scopes = append(scopes, nested)
-		}
+
+	type credentialNode struct {
+		value any
+		depth int
 	}
-	find := func(keys ...string) string {
-		for _, scope := range scopes {
-			for _, key := range keys {
-				if value, ok := scope[key].(string); ok && strings.TrimSpace(value) != "" {
-					return strings.TrimSpace(value)
+	queue := []credentialNode{{value: root}}
+	const maxDepth = 4
+	for len(queue) > 0 {
+		node := queue[0]
+		queue = queue[1:]
+		if values, ok := node.value.([]any); ok {
+			if node.depth < maxDepth {
+				for _, value := range values {
+					queue = append(queue, credentialNode{value: value, depth: node.depth + 1})
+				}
+			}
+			continue
+		}
+		scope, ok := node.value.(map[string]any)
+		if !ok {
+			continue
+		}
+		credential := AccountUsageCredential{
+			BaseURL: firstNonEmptyString(scope, "base_url", "baseUrl", "api_url", "apiUrl", "endpoint", "url"),
+			APIKey:  firstNonEmptyString(scope, "api_key", "apiKey", "apikey", "key", "token", "access_token", "accessToken"),
+		}
+		if credential.BaseURL != "" && credential.APIKey != "" {
+			return credential, true
+		}
+		if node.depth >= maxDepth {
+			continue
+		}
+
+		keys := make([]string, 0, len(scope))
+		for key := range scope {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			value := scope[key]
+			switch nested := value.(type) {
+			case map[string]any, []any:
+				queue = append(queue, credentialNode{value: nested, depth: node.depth + 1})
+			case string:
+				trimmed := strings.TrimSpace(nested)
+				if len(trimmed) < 2 || len(trimmed) > maxCredentialBytes || (trimmed[0] != '{' && trimmed[0] != '[') {
+					continue
+				}
+				var decoded any
+				if json.Unmarshal([]byte(trimmed), &decoded) == nil {
+					queue = append(queue, credentialNode{value: decoded, depth: node.depth + 1})
 				}
 			}
 		}
+	}
+	return AccountUsageCredential{}, false
+}
+
+// AccountUsageBalance reads the account usage snapshot exposed by recent
+// Sub2API deployments. It avoids exporting account credentials for providers
+// whose quota can already be read through the admin API.
+func (c *Sub2Client) AccountUsageBalance(ctx context.Context, accountID int64) (BalanceResult, error) {
+	if accountID <= 0 {
+		return BalanceResult{}, errors.New("Sub2API account ID must be positive")
+	}
+	endpoint := "/accounts/" + strconv.FormatInt(accountID, 10) + "/usage"
+	query := url.Values{"source": {"passive"}}
+	raw, err := c.request(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil, "application/json")
+	if err != nil {
+		return BalanceResult{}, err
+	}
+	data, err := unwrapJSON(raw)
+	if err != nil {
+		return BalanceResult{}, err
+	}
+	payload, err := decodeJSONObject(data)
+	if err != nil {
+		return BalanceResult{}, errors.New("Sub2API account usage returned invalid JSON")
+	}
+	result, ok := parseSub2APIUsageBalance(payload)
+	if !ok {
+		return BalanceResult{
+			Status: "unsupported", Provider: "sub2api-admin",
+			Message: "Sub2API 账号 usage 响应中没有可解析的配额字段", Endpoint: endpoint,
+		}, nil
+	}
+	result.Endpoint = endpoint
+	return result, nil
+}
+
+func parseSub2APIUsageBalance(payload map[string]any) (BalanceResult, bool) {
+	if message := firstNonEmptyString(payload, "error"); message != "" {
+		return BalanceResult{Status: "error", Provider: "sub2api-admin", Message: message}, true
+	}
+	for _, key := range []string{"needs_reauth", "is_banned", "is_forbidden"} {
+		if value, ok := payload[key].(bool); ok && value {
+			message := firstNonEmptyString(payload, "forbidden_reason", "message")
+			if message == "" {
+				message = "账号凭据无效或账号不可用"
+			}
+			return BalanceResult{Status: "invalid", Provider: "sub2api-admin", Message: message}, true
+		}
+	}
+
+	credits := arrayValue(payload["ai_credits"])
+	if len(credits) > 0 {
+		var total float64
+		for _, item := range credits {
+			if amount := firstNumber(objectValue(item), "amount"); amount != nil {
+				total += *amount
+			}
+		}
+		return BalanceResult{Status: "ok", Provider: "sub2api-admin", Remaining: float64Pointer(total), Unit: "credits"}, true
+	}
+
+	windows := []struct {
+		key  string
+		name string
+	}{
+		{key: "five_hour", name: "5h"},
+		{key: "seven_day", name: "7d"},
+		{key: "seven_day_sonnet", name: "7d Sonnet"},
+		{key: "seven_day_fable", name: "7d Fable"},
+		{key: "gemini_shared_daily", name: "1d"},
+		{key: "gemini_pro_daily", name: "Pro"},
+		{key: "gemini_flash_daily", name: "Flash"},
+	}
+	for _, candidate := range windows {
+		window := objectValue(payload[candidate.key])
+		if window == nil {
+			continue
+		}
+		usedRequests := firstNumber(window, "used_requests")
+		limitRequests := firstNumber(window, "limit_requests")
+		if usedRequests != nil && limitRequests != nil && *limitRequests >= 0 {
+			remaining := math.Max(0, *limitRequests-*usedRequests)
+			return BalanceResult{
+				Status: "ok", Provider: "sub2api-admin", PlanName: candidate.name,
+				Remaining: &remaining, Used: usedRequests, Total: limitRequests, Unit: "req",
+				Message: utilizationMessage(firstNumber(window, "utilization")),
+			}, true
+		}
+		if utilization := firstNumber(window, "utilization"); utilization != nil {
+			used := math.Max(0, *utilization)
+			remaining := math.Max(0, 100-used)
+			total := 100.0
+			return BalanceResult{
+				Status: "ok", Provider: "sub2api-admin", PlanName: candidate.name,
+				Remaining: &remaining, Used: &used, Total: &total, Unit: "%",
+				Message: utilizationMessage(utilization),
+			}, true
+		}
+	}
+	return BalanceResult{}, false
+}
+
+func utilizationMessage(value *float64) string {
+	if value == nil {
 		return ""
 	}
-	credential := AccountUsageCredential{
-		BaseURL: find("base_url", "baseUrl", "endpoint", "url"),
-		APIKey:  find("api_key", "apiKey", "key", "token", "access_token", "accessToken"),
-	}
-	return credential, credential.BaseURL != "" && credential.APIKey != ""
+	return "使用率 " + strconv.FormatFloat(*value, 'f', -1, 64) + "%"
+}
+
+func float64Pointer(value float64) *float64 {
+	return &value
 }
 
 func QueryUsageBalance(ctx context.Context, rawURL, apiKey string, client *http.Client) (BalanceResult, error) {

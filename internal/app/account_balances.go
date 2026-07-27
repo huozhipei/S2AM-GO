@@ -14,11 +14,9 @@ import (
 )
 
 const (
-	maxBalanceAccountIDs           = 200
-	balanceCredentialConcurrency   = 4
-	balanceCredentialExportTimeout = 12 * time.Second
-	balanceQueryConcurrency        = 6
-	balanceQueryTimeout            = 20 * time.Second
+	maxBalanceAccountIDs    = 200
+	balanceQueryConcurrency = 6
+	balanceQueryTimeout     = 20 * time.Second
 )
 
 type accountBalancesInput struct {
@@ -67,7 +65,6 @@ func (a *App) accountBalancesHandler(w http.ResponseWriter, r *http.Request) err
 		return &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "账号不存在或无权访问"}
 	}
 
-	credentials, preparationErrors := a.prepareUsageCredentials(r.Context(), identity.ID, works)
 	checkedAt := time.Now().UTC()
 	results := make([]accountBalanceResult, len(works))
 	jobs := make(chan int)
@@ -80,7 +77,7 @@ func (a *App) accountBalancesHandler(w http.ResponseWriter, r *http.Request) err
 			for index := range jobs {
 				work := works[index]
 				queryCtx, cancel := context.WithTimeout(r.Context(), balanceQueryTimeout)
-				balance := a.queryAccountBalance(queryCtx, work, credentials[work.ID], preparationErrors[work.ID])
+				balance := a.queryAccountBalance(queryCtx, work)
 				cancel()
 				results[index] = accountBalanceResult{AccountID: work.ID, CheckedAt: checkedAt, BalanceResult: balance}
 			}
@@ -154,82 +151,7 @@ func (a *App) loadAccountBalanceWork(ctx context.Context, ownerID string, accoun
 	return ordered, nil
 }
 
-func (a *App) prepareUsageCredentials(ctx context.Context, ownerID string, works []accountBalanceWork) (map[string]upstream.AccountUsageCredential, map[string]error) {
-	type siteBatch struct {
-		site  SiteSecret
-		works []accountBalanceWork
-	}
-	batches := make(map[string]*siteBatch)
-	for _, work := range works {
-		if work.SourceType == "newapi" {
-			continue
-		}
-		batch := batches[work.SiteID]
-		if batch == nil {
-			batch = &siteBatch{site: SiteSecret{
-				ID: work.SiteID, OwnerID: ownerID, Name: work.SiteName, BaseURL: work.SiteBaseURL,
-				APIKeyCiphertext: work.SiteAPIKeyCiphertext, Enabled: true,
-			}}
-			batches[work.SiteID] = batch
-		}
-		batch.works = append(batch.works, work)
-	}
-
-	credentials := make(map[string]upstream.AccountUsageCredential, len(works))
-	preparationErrors := make(map[string]error)
-	if len(batches) == 0 {
-		return credentials, preparationErrors
-	}
-	jobs := make(chan *siteBatch)
-	var workers sync.WaitGroup
-	var resultMutex sync.Mutex
-	workerCount := min(balanceCredentialConcurrency, len(batches))
-	workers.Add(workerCount)
-	for range workerCount {
-		go func() {
-			defer workers.Done()
-			for batch := range jobs {
-				client, err := a.sub2Client(batch.site)
-				if err != nil {
-					resultMutex.Lock()
-					for _, work := range batch.works {
-						preparationErrors[work.ID] = err
-					}
-					resultMutex.Unlock()
-					continue
-				}
-				remoteIDs := make([]int64, 0, len(batch.works))
-				for _, work := range batch.works {
-					remoteIDs = append(remoteIDs, work.RemoteID)
-				}
-				exportCtx, cancel := context.WithTimeout(ctx, balanceCredentialExportTimeout)
-				exported, exportErr := client.AccountUsageCredentials(exportCtx, remoteIDs)
-				cancel()
-				resultMutex.Lock()
-				if exportErr != nil {
-					for _, work := range batch.works {
-						preparationErrors[work.ID] = exportErr
-					}
-				} else {
-					for _, work := range batch.works {
-						if credential, ok := exported[work.RemoteID]; ok {
-							credentials[work.ID] = credential
-						}
-					}
-				}
-				resultMutex.Unlock()
-			}
-		}()
-	}
-	for _, batch := range batches {
-		jobs <- batch
-	}
-	close(jobs)
-	workers.Wait()
-	return credentials, preparationErrors
-}
-
-func (a *App) queryAccountBalance(ctx context.Context, work accountBalanceWork, usageCredential upstream.AccountUsageCredential, preparationErr error) upstream.BalanceResult {
+func (a *App) queryAccountBalance(ctx context.Context, work accountBalanceWork) upstream.BalanceResult {
 	if work.SourceType == "newapi" {
 		if work.SourceBaseURL == nil || work.SourceCredentialCiphertext == "" {
 			return upstream.BalanceResult{Status: "unsupported", Provider: "newapi", Message: "请先配置 NewAPI 源站地址和凭据"}
@@ -253,10 +175,35 @@ func (a *App) queryAccountBalance(ctx context.Context, work accountBalanceWork, 
 		return balance
 	}
 
-	if preparationErr != nil {
-		return balanceFailure(preparationErr, "usage")
+	client, err := a.sub2Client(SiteSecret{
+		ID: work.SiteID, Name: work.SiteName, BaseURL: work.SiteBaseURL,
+		APIKeyCiphertext: work.SiteAPIKeyCiphertext, Enabled: true,
+	})
+	if err != nil {
+		return balanceFailure(err, "sub2api-admin")
+	}
+
+	adminBalance, adminErr := client.AccountUsageBalance(ctx, work.RemoteID)
+	if adminErr == nil && (adminBalance.Status == "ok" || adminBalance.Status == "invalid") {
+		return adminBalance
+	}
+
+	exported, exportErr := client.AccountUsageCredentials(ctx, []int64{work.RemoteID})
+	usageCredential := exported[work.RemoteID]
+	if exportErr != nil {
+		if adminErr != nil {
+			return balanceFailure(errors.Join(adminErr, exportErr), "usage")
+		}
+		return balanceFailure(exportErr, "usage")
 	}
 	if usageCredential.BaseURL == "" || usageCredential.APIKey == "" {
+		if adminErr == nil && adminBalance.Message != "" {
+			adminBalance.Message += "；账号凭据中缺少 base_url 或 api_key"
+			return adminBalance
+		}
+		if adminErr != nil {
+			return upstream.BalanceResult{Status: "unsupported", Provider: "usage", Message: "Sub2API 账号 usage 接口不可用，且账号凭据中缺少 base_url 或 api_key"}
+		}
 		return upstream.BalanceResult{Status: "unsupported", Provider: "usage", Message: "账号凭据中缺少 base_url 或 api_key"}
 	}
 	balance, err := upstream.QueryUsageBalance(ctx, usageCredential.BaseURL, usageCredential.APIKey, a.httpClient)

@@ -516,6 +516,11 @@ func (c *Sub2Client) exportAccountSourceURLs(ctx context.Context, accountIDs []i
 	if err != nil {
 		return nil, err
 	}
+	if len(requested) == 1 && len(items) == 1 && items[0].ID == 0 {
+		for accountID := range requested {
+			items[0].ID = accountID
+		}
+	}
 	result := make(map[int64]sourceURLObservation, len(items))
 	for _, item := range items {
 		if _, ok := requested[item.ID]; !ok || item.Credentials == nil {
@@ -524,6 +529,38 @@ func (c *Sub2Client) exportAccountSourceURLs(ctx context.Context, accountIDs []i
 		known, observedURL := observeSourceBaseURL(item.Credentials)
 		if known {
 			result[item.ID] = sourceURLObservation{Known: true, URL: observedURL}
+		}
+	}
+	if len(requested) > 1 && len(result) < len(requested) {
+		missing := make(chan int64, len(requested)-len(result))
+		for accountID := range requested {
+			if _, ok := result[accountID]; !ok {
+				missing <- accountID
+			}
+		}
+		close(missing)
+
+		singles := make(chan map[int64]sourceURLObservation, cap(missing))
+		var workers sync.WaitGroup
+		workerCount := min(accountExportConcurrency, cap(missing))
+		workers.Add(workerCount)
+		for range workerCount {
+			go func() {
+				defer workers.Done()
+				for accountID := range missing {
+					observation, singleErr := c.exportAccountSourceURLs(ctx, []int64{accountID})
+					if singleErr == nil {
+						singles <- observation
+					}
+				}
+			}()
+		}
+		workers.Wait()
+		close(singles)
+		for observations := range singles {
+			for accountID, observation := range observations {
+				result[accountID] = observation
+			}
 		}
 	}
 	return result, nil
