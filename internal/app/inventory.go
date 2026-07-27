@@ -140,6 +140,7 @@ func (a *App) syncSite(ctx context.Context, siteID, ownerFilter, actorID, mode s
 	}
 	_ = a.audit(ctx, site.OwnerID, actorID, siteID, "", "inventory.sync", "success", map[string]any{"accounts": len(accounts), "groups": len(groups), "mode": mode})
 	a.applyEnabledGroupRulesForSite(ctx, siteID)
+	a.requestBalanceRefresh()
 	return nil
 }
 

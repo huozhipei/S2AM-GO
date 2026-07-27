@@ -37,6 +37,7 @@ type state struct {
 	probeFailures         map[int64]map[string]any
 	probeDelayMS          map[int64]int
 	probeRequests         map[int64]int
+	usageRequests         map[int64]int
 	schedulingFailures    map[int64]bool
 	billingRate           map[int64]float64
 	groupRate             float64
@@ -84,6 +85,7 @@ func newState() *state {
 		probeFailures:         make(map[int64]map[string]any),
 		probeDelayMS:          make(map[int64]int),
 		probeRequests:         make(map[int64]int),
+		usageRequests:         make(map[int64]int),
 		schedulingFailures:    make(map[int64]bool),
 		billingRate:           map[int64]float64{101: 0.75, 102: 1.25},
 		groupRate:             1,
@@ -246,6 +248,7 @@ func (s *state) accountRoute(w http.ResponseWriter, r *http.Request, path string
 			write(w, http.StatusBadRequest, map[string]any{"code": 400, "message": "passive usage required"})
 			return
 		}
+		s.usageRequests[id]++
 		write(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{
 			"five_hour": map[string]any{"utilization": 25},
 		}})
@@ -324,6 +327,7 @@ func (s *state) resetControl(w http.ResponseWriter, r *http.Request) {
 	s.probeFailures = fresh.probeFailures
 	s.probeDelayMS = fresh.probeDelayMS
 	s.probeRequests = fresh.probeRequests
+	s.usageRequests = fresh.usageRequests
 	s.schedulingFailures = fresh.schedulingFailures
 	s.billingRate = fresh.billingRate
 	s.groupRate = fresh.groupRate
@@ -346,6 +350,7 @@ func (s *state) controlStats(w http.ResponseWriter, r *http.Request) {
 	write(w, http.StatusOK, map[string]any{
 		"group_rate": s.groupRate, "group_updates": s.groupUpdates, "export_requests": s.exportRequests,
 		"probe_requests": s.probeRequests,
+		"usage_requests": s.usageRequests,
 	})
 }
 

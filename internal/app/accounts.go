@@ -326,6 +326,7 @@ func (a *App) updateAccountSettings(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
+	a.requestBalanceRefresh()
 	_, _ = a.db.Exec(r.Context(), `UPDATE sites SET next_reconcile_at=LEAST(next_reconcile_at,now()) WHERE id=$1`, account.SiteID)
 	_ = a.audit(r.Context(), identity.ID, identity.ID, account.SiteID, accountID, "account.settings.update", "success", map[string]any{
 		"health": input.HealthEnabled, "rate_sync": input.RateSyncEnabled, "priority": input.PriorityEnabled, "guard": input.GuardEnabled,

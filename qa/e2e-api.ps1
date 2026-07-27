@@ -334,6 +334,25 @@ function Wait-FakeProbeRequestCount {
     throw "timed out waiting for fake probe request $Minimum for remote account $RemoteID"
 }
 
+function Wait-AccountBalanceSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]$Session,
+        [Parameter(Mandatory = $true)][string]$AccountID
+    )
+    $Deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ([DateTime]::UtcNow -lt $Deadline) {
+        $Response = Invoke-AppAPI -Session $Session -Method POST -Path "/accounts/balances" -Body @{
+            account_ids = @($AccountID)
+        }
+        $Rows = @($Response.JSON.data)
+        if ($Rows.Count -eq 1 -and [string]$Rows[0].status -ne "pending") {
+            return $Response
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "timed out waiting for account balance snapshot $AccountID"
+}
+
 function New-AccountSettings {
     param([hashtable]$Overrides = @{})
     $Settings = [ordered]@{
@@ -556,9 +575,7 @@ try {
 	Assert-True ([int]$ObservedStats.export_requests -gt 0) "omitted list credentials must use the account export fallback"
 
 	Write-Step "checking Sub2API account balance through the admin usage snapshot"
-	$BalanceResponse = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/balances" -Body @{
-		account_ids = @([string]$Account101.id)
-	}
+	$BalanceResponse = Wait-AccountBalanceSnapshot -Session $AdminSession -AccountID ([string]$Account101.id)
 	$BalanceRows = @($BalanceResponse.JSON.data)
 	Assert-Count 1 $BalanceRows "account balance result"
 	Assert-Equal "ok" ([string]$BalanceRows[0].status) "Sub2API account balance status"
@@ -570,6 +587,15 @@ try {
 	Assert-Equal "%" ([string]$BalanceRows[0].unit) "Sub2API account balance unit"
 	Assert-True (-not $BalanceResponse.Raw.Contains("test-admin-key")) "balance API must not expose the site admin key"
 	Assert-True (-not $BalanceResponse.Raw.Contains("qa-export-secret-never-return")) "balance API must not expose account credentials"
+	$SnapshotCount = Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT count(*) FROM account_balance_snapshots WHERE account_id='$($Account101.id)'"
+	Assert-Equal 1 ([int]$SnapshotCount) "account balance snapshot must be persisted"
+	$UsageRequestsBefore = [int]((Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/control/stats").JSON.usage_requests."101")
+	$CachedBalanceResponse = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/balances" -Body @{
+		account_ids = @([string]$Account101.id)
+	}
+	Assert-Equal "ok" ([string]@($CachedBalanceResponse.JSON.data)[0].status) "cached account balance status"
+	$UsageRequestsAfter = [int]((Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/control/stats").JSON.usage_requests."101")
+	Assert-Equal $UsageRequestsBefore $UsageRequestsAfter "reading a cached balance must not query the upstream again"
 
 	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ export_available = $false })
 	[void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/sync")

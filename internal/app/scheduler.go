@@ -28,6 +28,11 @@ func (a *App) NewScheduler() *Scheduler {
 
 func (s *Scheduler) Run(ctx context.Context) {
 	s.app.logger.Info("scheduler started", slog.Int("workers", s.workers))
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.app.runAccountBalanceRefresher(ctx)
+	}()
 	ticker := time.NewTicker(time.Second)
 	cleanup := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()

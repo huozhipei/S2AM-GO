@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,6 +24,7 @@ type accountBalancesInput struct {
 
 type accountBalanceWork struct {
 	ID                         string
+	OwnerID                    string
 	SiteID                     string
 	SiteName                   string
 	SiteBaseURL                string
@@ -32,13 +32,20 @@ type accountBalanceWork struct {
 	RemoteID                   int64
 	SourceType                 string
 	SourceBaseURL              *string
+	ObservedSourceBaseURL      *string
 	SourceCredentialCiphertext string
 	SourceUserID               *string
 }
 
 type accountBalanceResult struct {
-	AccountID string    `json:"account_id"`
-	CheckedAt time.Time `json:"checked_at"`
+	AccountID string     `json:"account_id"`
+	CheckedAt *time.Time `json:"checked_at"`
+	upstream.BalanceResult
+}
+
+type accountBalanceSnapshot struct {
+	CacheKey  string
+	CheckedAt time.Time
 	upstream.BalanceResult
 }
 
@@ -65,29 +72,35 @@ func (a *App) accountBalancesHandler(w http.ResponseWriter, r *http.Request) err
 		return &apiError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "账号不存在或无权访问"}
 	}
 
-	checkedAt := time.Now().UTC()
+	snapshots, err := a.loadAccountBalanceSnapshots(r.Context(), accountIDs)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
 	results := make([]accountBalanceResult, len(works))
-	jobs := make(chan int)
-	var workers sync.WaitGroup
-	workerCount := min(balanceQueryConcurrency, len(works))
-	workers.Add(workerCount)
-	for range workerCount {
-		go func() {
-			defer workers.Done()
-			for index := range jobs {
-				work := works[index]
-				queryCtx, cancel := context.WithTimeout(r.Context(), balanceQueryTimeout)
-				balance := a.queryAccountBalance(queryCtx, work)
-				cancel()
-				results[index] = accountBalanceResult{AccountID: work.ID, CheckedAt: checkedAt, BalanceResult: balance}
+	refreshNeeded := false
+	for index, work := range works {
+		cacheKey := accountBalanceCacheKey(work)
+		snapshot, ok := snapshots[work.ID]
+		if !ok || snapshot.CacheKey != cacheKey {
+			refreshNeeded = true
+			results[index] = accountBalanceResult{
+				AccountID: work.ID,
+				BalanceResult: upstream.BalanceResult{
+					Status: "pending", Message: "余额快照等待后台刷新",
+				},
 			}
-		}()
+			continue
+		}
+		checkedAt := snapshot.CheckedAt
+		results[index] = accountBalanceResult{AccountID: work.ID, CheckedAt: &checkedAt, BalanceResult: snapshot.BalanceResult}
+		if now.Sub(snapshot.CheckedAt) >= balanceSnapshotMaxAge {
+			refreshNeeded = true
+		}
 	}
-	for index := range works {
-		jobs <- index
+	if refreshNeeded {
+		a.requestBalanceRefresh()
 	}
-	close(jobs)
-	workers.Wait()
 
 	writeData(w, http.StatusOK, results)
 	return nil
@@ -116,7 +129,7 @@ func normalizeBalanceAccountIDs(raw []string) ([]string, *apiError) {
 
 func (a *App) loadAccountBalanceWork(ctx context.Context, ownerID string, accountIDs []string) ([]accountBalanceWork, error) {
 	rows, err := a.db.Query(ctx, `
-		SELECT a.id::text,a.site_id::text,s.name,s.base_url,s.api_key_ciphertext,a.remote_id,a.source_type,a.source_base_url,a.source_credential_ciphertext,a.source_user_id
+		SELECT a.id::text,s.owner_id::text,a.site_id::text,s.name,s.base_url,s.api_key_ciphertext,a.remote_id,a.source_type,a.source_base_url,a.observed_source_base_url,a.source_credential_ciphertext,a.source_user_id
 		FROM upstream_accounts a JOIN sites s ON s.id=a.site_id
 		WHERE s.owner_id=$1 AND a.deleted_at IS NULL
 		  AND a.id=ANY(string_to_array($2, ',')::uuid[])`, ownerID, strings.Join(accountIDs, ","))
@@ -129,8 +142,8 @@ func (a *App) loadAccountBalanceWork(ctx context.Context, ownerID string, accoun
 		var work accountBalanceWork
 		var sourceCredential *string
 		if err := rows.Scan(
-			&work.ID, &work.SiteID, &work.SiteName, &work.SiteBaseURL, &work.SiteAPIKeyCiphertext, &work.RemoteID,
-			&work.SourceType, &work.SourceBaseURL, &sourceCredential, &work.SourceUserID,
+			&work.ID, &work.OwnerID, &work.SiteID, &work.SiteName, &work.SiteBaseURL, &work.SiteAPIKeyCiphertext, &work.RemoteID,
+			&work.SourceType, &work.SourceBaseURL, &work.ObservedSourceBaseURL, &sourceCredential, &work.SourceUserID,
 		); err != nil {
 			return nil, err
 		}

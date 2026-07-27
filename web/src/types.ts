@@ -118,7 +118,7 @@ export type HealthState = "unknown" | "healthy" | "failing" | "paused";
 export type SourceType = "sub2api" | "newapi";
 export type SourceCredentialState = "unknown" | "valid" | "invalid";
 export type FailureReason = "AUTH" | "BALANCE" | "RATE_LIMIT" | "UPSTREAM" | "TIMEOUT" | "CONFIGURATION" | "UNKNOWN";
-export type AccountBalanceStatus = "ok" | "unsupported" | "invalid" | "error";
+export type AccountBalanceStatus = "pending" | "ok" | "unsupported" | "invalid" | "error";
 
 export interface AccountBalance {
   account_id: string;
@@ -131,7 +131,7 @@ export interface AccountBalance {
   unit?: string;
   message?: string;
   endpoint?: string;
-  checked_at: string;
+  checked_at: string | null;
 }
 
 export interface Account {

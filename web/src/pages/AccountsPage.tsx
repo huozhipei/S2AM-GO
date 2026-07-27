@@ -7,7 +7,6 @@ import {
   Layers3,
   HeartPulse,
   ListFilter,
-  LoaderCircle,
   Pencil,
   Play,
   Power,
@@ -70,7 +69,6 @@ export function AccountsPage() {
   const [groupID, setGroupID] = useState("");
   const [filterOptions, setFilterOptions] = useState<AccountFilterOptions>({ platforms: [], groups: [], invalid_source_credentials: 0 });
   const [balances, setBalances] = useState<Record<string, AccountBalance>>({});
-  const [balanceLoading, setBalanceLoading] = useState(false);
   const [balanceError, setBalanceError] = useState("");
   const balanceRequestSequence = useRef(0);
   const [editing, setEditing] = useState<Account | null>(null);
@@ -94,10 +92,8 @@ export function AccountsPage() {
     if (items.length === 0) {
       if (!merge) setBalances({});
       setBalanceError("");
-      setBalanceLoading(false);
       return;
     }
-    setBalanceLoading(true);
     setBalanceError("");
     try {
       const results: AccountBalance[] = [];
@@ -114,8 +110,6 @@ export function AccountsPage() {
       if (requestSequence !== balanceRequestSequence.current) return;
       setBalanceError(errorMessage(cause));
       if (!merge) setBalances({});
-    } finally {
-      if (requestSequence === balanceRequestSequence.current) setBalanceLoading(false);
     }
   }, []);
 
@@ -148,6 +142,18 @@ export function AccountsPage() {
     const timer = window.setTimeout(() => void loadAccounts(), search ? 280 : 0);
     return () => window.clearTimeout(timer);
   }, [loadAccounts, search]);
+
+  useEffect(() => {
+    if (!accounts?.length || !Object.values(balances).some((balance) => balance.status === "pending")) return;
+    const timer = window.setTimeout(() => void loadBalances(accounts, true), 5_000);
+    return () => window.clearTimeout(timer);
+  }, [accounts, balances, loadBalances]);
+
+  useEffect(() => {
+    if (!accounts?.length) return;
+    const timer = window.setInterval(() => void loadBalances(accounts, true), 60_000);
+    return () => window.clearInterval(timer);
+  }, [accounts, loadBalances]);
 
   function replaceAccount(updated: Account) {
     setAccounts((current) => current?.map((item) => item.id === updated.id ? updated : item) ?? null);
@@ -227,8 +233,8 @@ export function AccountsPage() {
         title="账号"
         description="每项自动化策略均可按账号独立启用"
         actions={
-          <IconButton label="刷新账号及余额" onClick={() => void Promise.all([loadAccounts(true), loadFilterOptions()])} disabled={refreshing || balanceLoading}>
-            <RefreshCw size={17} className={refreshing || balanceLoading ? "spin" : undefined} />
+          <IconButton label="刷新账号及余额快照" onClick={() => void Promise.all([loadAccounts(true), loadFilterOptions()])} disabled={refreshing}>
+            <RefreshCw size={17} className={refreshing ? "spin" : undefined} />
           </IconButton>
         }
       />
@@ -353,7 +359,7 @@ export function AccountsPage() {
                 <strong>{formatRate(account.rate_multiplier)}</strong>
                 <span>{account.source_type === "newapi" ? "NewAPI" : "Sub2API"}{account.source_rate_multiplier != null ? ` · 源 ${formatRate(account.source_rate_multiplier)}` : ""}</span>
               </div>
-              <AccountBalanceValue balance={balances[account.id]} loading={balanceLoading} requestError={balanceError} />
+              <AccountBalanceValue balance={balances[account.id]} requestError={balanceError} />
               <div className="account-priority" role="cell">
                 <strong>{account.priority}</strong>
                 {account.guard_holding ? <Badge tone="warning">保护中</Badge> : <span>{account.priority_enabled ? "自动排序" : "固定"}</span>}
@@ -394,16 +400,13 @@ export function AccountsPage() {
   );
 }
 
-function AccountBalanceValue({ balance, loading, requestError }: { balance?: AccountBalance; loading: boolean; requestError: string }) {
-  if (loading) {
-    return <div className="account-balance account-balance-state" role="cell"><LoaderCircle size={13} className="spin" /><span>查询中</span></div>;
-  }
+function AccountBalanceValue({ balance, requestError }: { balance?: AccountBalance; requestError: string }) {
   if (!balance) {
-    return <div className="account-balance account-balance-state" role="cell" title={requestError}><span>{requestError ? "查询失败" : "-"}</span></div>;
+    return <div className="account-balance account-balance-state" role="cell" title={requestError}><span>{requestError ? "读取失败" : "暂无快照"}</span></div>;
   }
-  const title = [balance.provider, balance.plan_name, balance.endpoint, balance.message, formatDate(balance.checked_at)].filter(Boolean).join(" · ");
+  const title = [balance.provider, balance.plan_name, balance.endpoint, balance.message, balance.checked_at ? formatDate(balance.checked_at) : ""].filter(Boolean).join(" · ");
   if (balance.status !== "ok") {
-    const labels = { unsupported: "不支持", invalid: "凭据无效", error: "查询失败" } as const;
+    const labels = { pending: "待刷新", unsupported: "不支持", invalid: "凭据无效", error: "查询失败" } as const;
     return <div className="account-balance account-balance-state" role="cell" title={title}><span>{labels[balance.status]}</span></div>;
   }
   const unit = balance.unit || "USD";

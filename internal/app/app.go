@@ -14,13 +14,14 @@ import (
 )
 
 type App struct {
-	config     config.Config
-	db         *pgxpool.Pool
-	cipher     *secret.Cipher
-	httpClient *http.Client
-	versions   *versionChecker
-	auditLog   *auditlog.Store
-	logger     *slog.Logger
+	config               config.Config
+	db                   *pgxpool.Pool
+	cipher               *secret.Cipher
+	httpClient           *http.Client
+	versions             *versionChecker
+	auditLog             *auditlog.Store
+	logger               *slog.Logger
+	balanceRefreshSignal chan struct{}
 }
 
 func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) (*App, error) {
@@ -34,13 +35,14 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) (*App, error)
 	}
 	httpClient := upstream.NewHTTPClient(cfg.AllowPrivateUpstreams)
 	application := &App{
-		config:     cfg,
-		db:         db,
-		cipher:     cipher,
-		httpClient: httpClient,
-		versions:   newVersionChecker(httpClient),
-		auditLog:   auditStore,
-		logger:     logger,
+		config:               cfg,
+		db:                   db,
+		cipher:               cipher,
+		httpClient:           httpClient,
+		versions:             newVersionChecker(httpClient),
+		auditLog:             auditStore,
+		logger:               logger,
+		balanceRefreshSignal: make(chan struct{}, 1),
 	}
 	if err := application.migrateLegacyAuditEvents(context.Background()); err != nil {
 		return nil, err
