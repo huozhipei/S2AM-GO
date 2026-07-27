@@ -844,6 +844,14 @@ code, pre, .mono { font-family: var(--font-mono); }
 .boot-screen p { max-width: 420px; color: var(--muted); font-size: 12px; }
 .boot-error-icon { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
 
+@media (min-width: 2048px) {
+  /* Keep full-screen sizing and Radix portal coordinates neutral under the 110% body zoom. */
+  body { min-height: 90.91vh; zoom: 1.1; }
+  .app-shell, .main-content, .auth-page, .boot-screen { min-height: 90.91vh; }
+  [data-radix-popper-content-wrapper] { zoom: 0.9091; }
+  .select-content, .combobox-content, .top-nav-account-menu { zoom: 1.1; }
+}
+
 @media (max-width: 1220px) {
   .page { padding-right: 30px; padding-left: 30px; }
   .account-table-head, .account-row { grid-template-columns: minmax(225px, 1.35fr) 132px 92px 74px 218px 106px; column-gap: 10px; }
