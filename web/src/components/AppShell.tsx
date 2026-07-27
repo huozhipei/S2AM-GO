@@ -1,6 +1,8 @@
 import {
   Activity,
   Database,
+  ExternalLink,
+  Github,
   LayoutDashboard,
   Layers3,
   LogOut,
@@ -12,7 +14,8 @@ import {
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link, NavLink } from "react-router-dom";
-import type { User } from "../types";
+import { api } from "../api";
+import type { User, VersionStatus } from "../types";
 import { cx } from "./ui";
 
 interface AppShellProps {
@@ -31,7 +34,7 @@ const commonLinks = [
   { to: "/events", label: "活动日志", icon: Activity },
 ];
 
-type DockItem = `nav:${string}` | "theme" | "account";
+type DockItem = `nav:${string}` | "github" | "theme" | "account";
 
 function dockLabelStyle(label: string): CSSProperties {
   return { "--dock-label-width": `${Array.from(label).length}em` } as CSSProperties;
@@ -40,11 +43,15 @@ function dockLabelStyle(label: string): CSSProperties {
 export function AppShell({ user, dark, onToggleTheme, onLogout, children }: AppShellProps) {
   const [expandedItem, setExpandedItem] = useState<DockItem | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [versionStatus, setVersionStatus] = useState<VersionStatus | null>(null);
   const collapseTimer = useRef<number | null>(null);
   const links = user.role === "admin"
     ? [...commonLinks, { to: "/users", label: "用户", icon: UsersRound }]
     : commonLinks;
   const roleLabel = user.role === "admin" ? "管理员" : "用户";
+  const githubLabel = versionStatus?.update_available && versionStatus.latest_version
+    ? `发现新版本 ${versionStatus.latest_version}`
+    : "GitHub";
 
   const clearCollapseTimer = useCallback(() => {
     if (collapseTimer.current !== null) {
@@ -67,6 +74,16 @@ export function AppShell({ user, dark, onToggleTheme, onLogout, children }: AppS
   }, [clearCollapseTimer]);
 
   useEffect(() => clearCollapseTimer, [clearCollapseTimer]);
+
+  useEffect(() => {
+    let active = true;
+    void api<VersionStatus>("/version")
+      .then((status) => {
+        if (active) setVersionStatus(status);
+      })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, []);
 
   const dockInteractions = (item: DockItem) => ({
     onPointerEnter: () => expandDockItem(item),
@@ -105,6 +122,23 @@ export function AppShell({ user, dark, onToggleTheme, onLogout, children }: AppS
 
           <span className="top-nav-divider" aria-hidden="true" />
           <div className="top-nav-actions">
+            <a
+              className={cx("top-nav-action", "top-nav-github", expandedItem === "github" && "dock-item-expanded")}
+              href="https://github.com/langrenjh-alt/S2AM-GO"
+              target="_blank"
+              rel="noopener noreferrer"
+              style={dockLabelStyle("GitHub")}
+              aria-label={githubLabel}
+              title={githubLabel}
+              {...dockInteractions("github")}
+            >
+              <span className="top-nav-action-icon">
+                <Github size={17} aria-hidden="true" />
+                {versionStatus?.update_available && <span className="top-nav-update-dot" aria-hidden="true" />}
+              </span>
+              <span className="top-nav-action-label">GitHub</span>
+            </a>
+
             <button
               className={cx("top-nav-action", expandedItem === "theme" && "dock-item-expanded")}
               type="button"
@@ -153,6 +187,25 @@ export function AppShell({ user, dark, onToggleTheme, onLogout, children }: AppS
                       <small>{roleLabel}</small>
                     </span>
                   </div>
+                  {versionStatus && (
+                    <a
+                      className="top-nav-version"
+                      href={versionStatus.update_available && versionStatus.release_url
+                        ? versionStatus.release_url
+                        : `${versionStatus.repository_url}/releases`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`提交 ${versionStatus.commit} · 构建时间 ${versionStatus.build_time}`}
+                    >
+                      <span>S2AM-GO <strong>{versionStatus.current_version}</strong></span>
+                      {versionStatus.update_available && versionStatus.latest_version && (
+                        <span className="top-nav-version-update">
+                          可更新至 {versionStatus.latest_version}
+                          <ExternalLink size={12} aria-hidden="true" />
+                        </span>
+                      )}
+                    </a>
+                  )}
                   <button className="top-nav-logout" type="button" onClick={onLogout}>
                     <LogOut size={16} aria-hidden="true" />
                     <span>退出登录</span>

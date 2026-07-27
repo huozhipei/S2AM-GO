@@ -1,10 +1,24 @@
 # S2AM-GO
 
+<p align="center">
+  <strong>简体中文</strong> · <a href="./README.en.md">English</a>
+</p>
+
 S2AM-GO 是面向 Sub2API 的轻量账号调度与运维控制台。后端使用 Go，前端使用 React/Vite 并嵌入同一个二进制；运行时只依赖 PostgreSQL。默认监听端口为 `33777`。
 
-这个版本有意删除旧版的“智能调度”：不会计算或改写 `concurrency`、`load_factor` 等容量参数。系统只处理账号探活与自动停用/恢复、账号倍率回写、按倍率排序、分组倍率保护、分组倍率跟踪，以及这些能力的账号级开关。
+这个版本有意删除旧版的“智能调度”：不会计算或改写 `concurrency`、`load_factor` 等容量参数。系统只处理账号探活与自动停用/恢复、上游余额读取、账号倍率回写、按倍率排序、分组倍率保护、分组倍率跟踪，以及这些能力的账号级开关。
 
 > S2AM-GO 会通过 Sub2API Admin API 改写真实账号的 `schedulable`、`rate_multiplier` 和 `priority`。首次启用自动化前，应先在测试账号上验证站点版本、权限和倍率配置。
+
+## 项目截图
+
+### 运行总览
+
+![S2AM-GO 运行总览](docs/screenshots/overview.png)
+
+### 账号管理与余额
+
+![S2AM-GO 账号管理与余额](docs/screenshots/accounts.png)
 
 ## 功能
 
@@ -57,6 +71,12 @@ effective_rate = source_rate / recharge_ratio
 库存同步会把 Sub2API 账号资料中观察到的上游地址保存为只读的 `observed_source_base_url`；NewAPI 设置中由用户确认或修改的地址保存为独立的 `source_base_url`。观察值后续变化不会覆盖用户值，切换到 NewAPI 时界面会在用户值为空的情况下用观察值预填，但输入框仍可编辑。账号名称会优先使用用户配置值、其次使用观察值作为源站外链，并在新标签页打开；没有可用地址时只显示文本。
 
 S2AM-GO 在库存同步时根据账号平台、类型、凭据元数据和账单探测标记区分 Sub2API/NewAPI；对仍无法判断且符合条件的 OpenAI API Key 上游，还会使用受限 HTTP 客户端检查源站 `/api/status`。无法确认时保留或使用 `sub2api`。在账号设置中手工选择来源类型会置 `source_type_locked=true`，后续库存同步不会再用自动分类覆盖该选择。
+
+### 余额与版本提醒
+
+账号页会批量读取当前列表中账号的上游余额。Sub2API 类型账号通过托管站点的账号导出接口仅提取 `base_url` 和 `api_key`，再以 Bearer 认证请求源站 `/v1/usage`；NewAPI 类型账号使用已加密保存的地址、凭据和可选 `New-Api-User`，优先读取订阅接口并回退到用户信息接口。界面显示剩余额度，并在响应可用时同时显示已用、总额和套餐名称。余额请求有独立的批量上限、并发和超时控制，原始凭据不会返回浏览器。
+
+悬浮导航提供项目 GitHub 入口。账户菜单显示当前构建版本、commit 和构建时间；服务端通过 GitHub `releases/latest` 重定向检查最新 Release，标准语义版本高于当前版本时在 GitHub 图标上显示红点，并把版本行链接到最新 Release。成功检查缓存 6 小时，失败只做短期缓存且不会影响控制台加载；`dev` 或非标准版本不会误报更新。
 
 ### 分组倍率跟踪
 
@@ -444,6 +464,7 @@ API 前缀为 `/api/v1`。成功响应统一为 `{"data": ...}`；错误响应�
 | `POST` | `/api/v1/auth/login` | 登录并签发会话与 CSRF Cookie |
 | `GET` | `/api/v1/auth/me` | 当前用户 |
 | `POST` | `/api/v1/auth/logout` | 注销当前会话 |
+| `GET` | `/api/v1/version` | 当前构建版本、最新 GitHub Release 与更新状态；成功结果缓存 6 小时 |
 | `GET` | `/api/v1/overview` | 当前用户站点、账号和健康状态汇总 |
 | `GET/POST` | `/api/v1/sites` | 列出/创建当前用户站点 |
 | `PATCH/DELETE` | `/api/v1/sites/{siteID}/` | 更新/删除当前用户站点 |
@@ -452,6 +473,7 @@ API 前缀为 `/api/v1`。成功响应统一为 `{"data": ...}`；错误响应�
 | `POST` | `/api/v1/sites/{siteID}/reconcile` | 立即执行排序与保护 |
 | `GET` | `/api/v1/accounts` | 账号列表（最多 2000 条）；支持 `site_id`、`search`、`state`、`platform`、`group_id` |
 | `GET` | `/api/v1/accounts/filter-options` | 当前用户可用筛选项；返回 `platforms` 及带 `id/name/site_id/site_name` 的 `groups` |
+| `POST` | `/api/v1/accounts/balances` | 批量读取指定账号的上游余额 |
 | `PUT` | `/api/v1/accounts/{accountID}/settings` | 完整更新四类账号开关和参数 |
 | `PUT` | `/api/v1/accounts/{accountID}/scheduling` | 人工设置账号调度状态并清除 `managed_hold`；请求体为 `{"schedulable":true/false}` |
 | `POST` | `/api/v1/accounts/{accountID}/probe` | 立即探测 |

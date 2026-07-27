@@ -18,6 +18,7 @@ type App struct {
 	db         *pgxpool.Pool
 	cipher     *secret.Cipher
 	httpClient *http.Client
+	versions   *versionChecker
 	auditLog   *auditlog.Store
 	logger     *slog.Logger
 }
@@ -31,11 +32,13 @@ func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) (*App, error)
 	if err != nil {
 		return nil, err
 	}
+	httpClient := upstream.NewHTTPClient(cfg.AllowPrivateUpstreams)
 	application := &App{
 		config:     cfg,
 		db:         db,
 		cipher:     cipher,
-		httpClient: upstream.NewHTTPClient(cfg.AllowPrivateUpstreams),
+		httpClient: httpClient,
+		versions:   newVersionChecker(httpClient),
 		auditLog:   auditStore,
 		logger:     logger,
 	}

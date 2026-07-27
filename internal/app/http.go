@@ -59,6 +59,7 @@ func (a *App) Router() http.Handler {
 			protected.Use(a.verifyCSRF)
 			protected.Get("/auth/me", a.wrap(a.me))
 			protected.Post("/auth/logout", a.wrap(a.logout))
+			protected.Get("/version", a.wrap(a.versionStatusHandler))
 			protected.Get("/overview", a.wrap(a.overview))
 			protected.Get("/sites", a.wrap(a.listSites))
 			protected.Post("/sites", a.wrap(a.createSite))
@@ -71,6 +72,7 @@ func (a *App) Router() http.Handler {
 			})
 			protected.Get("/accounts", a.wrap(a.listAccounts))
 			protected.Get("/accounts/filter-options", a.wrap(a.accountFilterOptions))
+			protected.Post("/accounts/balances", a.wrap(a.accountBalancesHandler))
 			protected.Route("/accounts/{accountID}", func(account chi.Router) {
 				account.Put("/settings", a.wrap(a.updateAccountSettings))
 				account.Put("/scheduling", a.wrap(a.updateAccountScheduling))

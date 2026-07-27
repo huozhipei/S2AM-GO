@@ -435,7 +435,9 @@ func (s *state) newAPISelf(w http.ResponseWriter, r *http.Request) {
 	if !s.authNewAPI(w, r) {
 		return
 	}
-	write(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{"group": "default"}})
+	write(w, http.StatusOK, map[string]any{"success": true, "data": map[string]any{
+		"group": "default", "quota": 1_250_000, "used_quota": 750_000,
+	}})
 }
 
 func (s *state) newAPIPricing(w http.ResponseWriter, r *http.Request) {

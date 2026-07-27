@@ -7,6 +7,7 @@ import {
   Layers3,
   HeartPulse,
   ListFilter,
+  LoaderCircle,
   Pencil,
   Play,
   Power,
@@ -15,12 +16,13 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  WalletCards,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api, errorMessage, json } from "../api";
 import { effectiveSourceBaseURL, formatDate, formatPercent, formatRate, settingsFromAccount } from "../lib";
-import type { Account, AccountSettingsInput, FailureReason, HealthState, ProbeModel, Site, SourceGroup, SourceType } from "../types";
+import type { Account, AccountBalance, AccountSettingsInput, FailureReason, HealthState, ProbeModel, Site, SourceGroup, SourceType } from "../types";
 import {
   Badge,
   Button,
@@ -67,6 +69,10 @@ export function AccountsPage() {
   const [platform, setPlatform] = useState("");
   const [groupID, setGroupID] = useState("");
   const [filterOptions, setFilterOptions] = useState<AccountFilterOptions>({ platforms: [], groups: [], invalid_source_credentials: 0 });
+  const [balances, setBalances] = useState<Record<string, AccountBalance>>({});
+  const [balanceLoading, setBalanceLoading] = useState(false);
+  const [balanceError, setBalanceError] = useState("");
+  const balanceRequestSequence = useRef(0);
   const [editing, setEditing] = useState<Account | null>(null);
   const [busy, setBusy] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -83,17 +89,50 @@ export function AccountsPage() {
     return value ? `?${value}` : "";
   }, [groupID, platform, search, siteID, state]);
 
+  const loadBalances = useCallback(async (items: Account[], merge = false) => {
+    const requestSequence = ++balanceRequestSequence.current;
+    if (items.length === 0) {
+      if (!merge) setBalances({});
+      setBalanceError("");
+      setBalanceLoading(false);
+      return;
+    }
+    setBalanceLoading(true);
+    setBalanceError("");
+    try {
+      const results: AccountBalance[] = [];
+      for (let start = 0; start < items.length; start += 200) {
+        results.push(...await api<AccountBalance[]>("/accounts/balances", {
+          method: "POST",
+          ...json({ account_ids: items.slice(start, start + 200).map((account) => account.id) }),
+        }));
+      }
+      if (requestSequence !== balanceRequestSequence.current) return;
+      const next = Object.fromEntries(results.map((balance) => [balance.account_id, balance]));
+      setBalances((current) => merge ? { ...current, ...next } : next);
+    } catch (cause) {
+      if (requestSequence !== balanceRequestSequence.current) return;
+      setBalanceError(errorMessage(cause));
+      if (!merge) setBalances({});
+    } finally {
+      if (requestSequence === balanceRequestSequence.current) setBalanceLoading(false);
+    }
+  }, []);
+
   const loadAccounts = useCallback(async (quiet = false) => {
     setError("");
     setRefreshing(quiet);
     try {
-      setAccounts(await api<Account[]>(`/accounts${query}`));
+      const items = await api<Account[]>(`/accounts${query}`);
+      setAccounts(items);
+      if (quiet) await loadBalances(items);
+      else void loadBalances(items);
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
       setRefreshing(false);
     }
-  }, [query]);
+  }, [loadBalances, query]);
 
   const loadFilterOptions = useCallback(async () => {
     setFilterOptions(await api<AccountFilterOptions>("/accounts/filter-options"));
@@ -188,8 +227,8 @@ export function AccountsPage() {
         title="账号"
         description="每项自动化策略均可按账号独立启用"
         actions={
-          <IconButton label="刷新账号" onClick={() => void Promise.all([loadAccounts(true), loadFilterOptions()])} disabled={refreshing}>
-            <RefreshCw size={17} className={refreshing ? "spin" : undefined} />
+          <IconButton label="刷新账号及余额" onClick={() => void Promise.all([loadAccounts(true), loadFilterOptions()])} disabled={refreshing || balanceLoading}>
+            <RefreshCw size={17} className={refreshing || balanceLoading ? "spin" : undefined} />
           </IconButton>
         }
       />
@@ -268,7 +307,7 @@ export function AccountsPage() {
       ) : (
         <div className="account-table" role="table" aria-label="账号列表">
           <div className="account-table-head" role="row">
-            <span>账号</span><span>探测</span><span>倍率</span><span>优先级</span><span>自动化</span><span className="sr-only">操作</span>
+            <span>账号</span><span>探测</span><span>倍率</span><span>余额</span><span>优先级</span><span>自动化</span><span className="sr-only">操作</span>
           </div>
           {accounts.map((account) => {
             const sourceBaseURL = effectiveSourceBaseURL(account);
@@ -314,6 +353,7 @@ export function AccountsPage() {
                 <strong>{formatRate(account.rate_multiplier)}</strong>
                 <span>{account.source_type === "newapi" ? "NewAPI" : "Sub2API"}{account.source_rate_multiplier != null ? ` · 源 ${formatRate(account.source_rate_multiplier)}` : ""}</span>
               </div>
+              <AccountBalanceValue balance={balances[account.id]} loading={balanceLoading} requestError={balanceError} />
               <div className="account-priority" role="cell">
                 <strong>{account.priority}</strong>
                 {account.guard_holding ? <Badge tone="warning">保护中</Badge> : <span>{account.priority_enabled ? "自动排序" : "固定"}</span>}
@@ -348,10 +388,43 @@ export function AccountsPage() {
       <AccountSettingsModal
         account={editing}
         onClose={() => setEditing(null)}
-        onSaved={(updated) => { replaceAccount(updated); setEditing(null); void loadFilterOptions(); }}
+        onSaved={(updated) => { replaceAccount(updated); setEditing(null); void Promise.all([loadFilterOptions(), loadBalances([updated], true)]); }}
       />
     </div>
   );
+}
+
+function AccountBalanceValue({ balance, loading, requestError }: { balance?: AccountBalance; loading: boolean; requestError: string }) {
+  if (loading) {
+    return <div className="account-balance account-balance-state" role="cell"><LoaderCircle size={13} className="spin" /><span>查询中</span></div>;
+  }
+  if (!balance) {
+    return <div className="account-balance account-balance-state" role="cell" title={requestError}><span>{requestError ? "查询失败" : "-"}</span></div>;
+  }
+  const title = [balance.provider, balance.plan_name, balance.endpoint, balance.message, formatDate(balance.checked_at)].filter(Boolean).join(" · ");
+  if (balance.status !== "ok") {
+    const labels = { unsupported: "不支持", invalid: "凭据无效", error: "查询失败" } as const;
+    return <div className="account-balance account-balance-state" role="cell" title={title}><span>{labels[balance.status]}</span></div>;
+  }
+  const unit = balance.unit || "USD";
+  const details = [
+    balance.plan_name,
+    balance.used != null ? `已用 ${formatBalanceNumber(balance.used)}` : "",
+    balance.total != null ? `总 ${formatBalanceNumber(balance.total)}` : "",
+  ].filter(Boolean).join(" · ");
+  return (
+    <div className="account-balance" role="cell" title={title}>
+      <strong>{formatBalanceNumber(balance.remaining)} <small>{unit}</small></strong>
+      <span><WalletCards size={12} aria-hidden="true" />{details || (balance.provider === "newapi" ? "NewAPI" : "Usage")}</span>
+    </div>
+  );
+}
+
+function formatBalanceNumber(value: number | null | undefined) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "-";
+  if (Math.abs(value) >= 1000) return value.toFixed(0);
+  if (Math.abs(value) >= 1) return value.toFixed(2).replace(/\.?0+$/, "");
+  return value.toFixed(4).replace(/\.?0+$/, "");
 }
 
 function AutomationToggle({ icon, label, checked, disabled, onChange }: { icon: React.ReactNode; label: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void }) {

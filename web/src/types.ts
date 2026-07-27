@@ -13,6 +13,17 @@ export interface SetupStatus {
   initialized: boolean;
 }
 
+export interface VersionStatus {
+  current_version: string;
+  latest_version?: string;
+  update_available: boolean;
+  repository_url: string;
+  release_url?: string;
+  commit: string;
+  build_time: string;
+  checked_at: string;
+}
+
 export interface Overview {
   sites: number;
   accounts: number;
@@ -107,6 +118,21 @@ export type HealthState = "unknown" | "healthy" | "failing" | "paused";
 export type SourceType = "sub2api" | "newapi";
 export type SourceCredentialState = "unknown" | "valid" | "invalid";
 export type FailureReason = "AUTH" | "BALANCE" | "RATE_LIMIT" | "UPSTREAM" | "TIMEOUT" | "CONFIGURATION" | "UNKNOWN";
+export type AccountBalanceStatus = "ok" | "unsupported" | "invalid" | "error";
+
+export interface AccountBalance {
+  account_id: string;
+  status: AccountBalanceStatus;
+  provider?: "usage" | "newapi" | string;
+  plan_name?: string;
+  remaining: number | null;
+  used?: number | null;
+  total?: number | null;
+  unit?: string;
+  message?: string;
+  endpoint?: string;
+  checked_at: string;
+}
 
 export interface Account {
   id: string;
