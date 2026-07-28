@@ -6,6 +6,7 @@ import { AppShell } from "./components/AppShell";
 import { Button, ToastProvider } from "./components/ui";
 import { AccountsPage } from "./pages/AccountsPage";
 import { AuthPage } from "./pages/AuthPage";
+import { BalanceAlertsPage } from "./pages/BalanceAlertsPage";
 import { EventsPage } from "./pages/EventsPage";
 import { GroupsPage } from "./pages/GroupsPage";
 import { OverviewPage } from "./pages/OverviewPage";
@@ -101,6 +102,7 @@ function AuthenticatedApp({ user, dark, setDark, onSessionEnded }: { user: User;
         <Route path="/accounts" element={<AccountsPage />} />
         <Route path="/groups" element={<GroupsPage />} />
         <Route path="/events" element={<EventsPage />} />
+        <Route path="/alerts" element={<BalanceAlertsPage />} />
         <Route path="/users" element={user.role === "admin" ? <UsersPage currentUser={user} /> : <Navigate to="/" replace />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

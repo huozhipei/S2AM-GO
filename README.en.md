@@ -43,6 +43,8 @@ The account page loads balances in bounded batches:
 - Raw credentials never leave the backend and are never serialized into API responses.
 - Batch size, export concurrency, query concurrency, and timeouts are bounded.
 
+Each user can configure one workspace-wide balance threshold, Enterprise WeChat group-robot webhook, and notification cooldown from the Alerts page. After refreshing balance snapshots, the backend compares the threshold in each upstream's original balance unit and sends one aggregated `markdown` message listing all low-balance accounts. PostgreSQL claims the cooldown window atomically, so multiple S2AM-GO instances cannot send duplicate automatic alerts for the same user during one cooldown. Webhook URLs are encrypted with AES-256-GCM and neither the URL nor robot key is echoed by the API. A separate test action verifies the saved webhook.
+
 ### Rate synchronization
 
 Two source types are supported:
@@ -284,6 +286,8 @@ All application API routes use the `/api/v1` prefix. Successful responses use `{
 | `POST` | `/api/v1/sites/{siteID}/reconcile` | Reconcile ordering and guards now |
 | `GET` | `/api/v1/accounts` | Filtered account list |
 | `POST` | `/api/v1/accounts/balances` | Batch upstream balance lookup |
+| `GET/PUT` | `/api/v1/settings/balance-alert` | Read or update workspace-wide balance alert settings |
+| `POST` | `/api/v1/settings/balance-alert/test` | Send a test message to the saved Enterprise WeChat webhook |
 | `PUT` | `/api/v1/accounts/{accountID}/settings` | Replace account automation settings |
 | `PUT` | `/api/v1/accounts/{accountID}/scheduling` | Set manual scheduling state |
 | `POST` | `/api/v1/accounts/{accountID}/probe` | Probe an account now |

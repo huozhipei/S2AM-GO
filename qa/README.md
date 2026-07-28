@@ -8,6 +8,8 @@ The script covers:
 
 - account automation defaults (`30`/`7`/`2`, OpenAI `gpt-5.5`, and a `30`
   second rate-sync interval);
+- tenant-wide balance-alert defaults, validation, webhook non-disclosure, and
+  encrypted webhook storage;
 - consecutive probe failures, managed pause, successful restoration, and
   manual scheduling ownership that is never restored by a successful probe;
 - the recent-60-probe Uptime cap, percentage, empty state, range, and compact

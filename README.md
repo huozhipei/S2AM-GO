@@ -76,6 +76,8 @@ S2AM-GO 在库存同步时根据账号平台、类型、凭据元数据和账单
 
 账号页会批量读取当前列表中账号的上游余额。Sub2API 类型账号通过托管站点的账号导出接口仅提取 `base_url` 和 `api_key`，再以 Bearer 认证请求源站 `/v1/usage`；NewAPI 类型账号使用已加密保存的地址、凭据和可选 `New-Api-User`，优先读取订阅接口并回退到用户信息接口。界面显示剩余额度，并在响应可用时同时显示已用、总额和套餐名称。余额请求有独立的批量上限、并发和超时控制，原始凭据不会返回浏览器。
 
+每个用户可以在“预警”页面设置一份作用于当前工作区全部账号的余额阈值、企业微信群机器人 webhook 和通知冷却周期。后台余额快照刷新后，会按上游返回的原始余额单位比较阈值，将所有低余额账号汇总为一条企业微信 `markdown` 消息。冷却窗口通过 PostgreSQL 原子领取，即使部署多个 S2AM-GO 实例，同一用户在冷却期内也只会触发一次自动通知。机器人 webhook 使用 AES-256-GCM 加密保存，API 不回显 URL 或机器人 key；设置页支持独立发送测试通知。
+
 悬浮导航提供项目 GitHub 入口。账户菜单显示当前构建版本、commit 和构建时间；服务端通过 GitHub `releases/latest` 重定向检查最新 Release，标准语义版本高于当前版本时在 GitHub 图标上显示红点，并把版本行链接到最新 Release。成功检查缓存 6 小时，失败只做短期缓存且不会影响控制台加载；`dev` 或非标准版本不会误报更新。
 
 ### 分组倍率跟踪
@@ -474,6 +476,8 @@ API 前缀为 `/api/v1`。成功响应统一为 `{"data": ...}`；错误响应�
 | `GET` | `/api/v1/accounts` | 账号列表（最多 2000 条）；支持 `site_id`、`search`、`state`、`platform`、`group_id` |
 | `GET` | `/api/v1/accounts/filter-options` | 当前用户可用筛选项；返回 `platforms` 及带 `id/name/site_id/site_name` 的 `groups` |
 | `POST` | `/api/v1/accounts/balances` | 批量读取指定账号的上游余额 |
+| `GET/PUT` | `/api/v1/settings/balance-alert` | 读取或更新当前用户的全局余额预警设置 |
+| `POST` | `/api/v1/settings/balance-alert/test` | 向已保存的企业微信 webhook 发送测试通知 |
 | `PUT` | `/api/v1/accounts/{accountID}/settings` | 完整更新四类账号开关和参数 |
 | `PUT` | `/api/v1/accounts/{accountID}/scheduling` | 人工设置账号调度状态并清除 `managed_hold`；请求体为 `{"schedulable":true/false}` |
 | `POST` | `/api/v1/accounts/{accountID}/probe` | 立即探测 |

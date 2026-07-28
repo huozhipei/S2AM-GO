@@ -134,6 +134,17 @@ export interface AccountBalance {
   checked_at: string | null;
 }
 
+export interface BalanceAlertSettings {
+  enabled: boolean;
+  threshold: number;
+  cooldown_seconds: number;
+  webhook_configured: boolean;
+  cooldown_until?: string;
+  last_attempt_at?: string;
+  last_notified_at?: string;
+  last_error?: string;
+}
+
 export interface Account {
   id: string;
   site_id: string;

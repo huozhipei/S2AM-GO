@@ -539,6 +539,54 @@ try {
     Assert-Equal "admin" $Setup.JSON.data.role "the first user must be an administrator"
     [void](Get-CSRFToken -Session $AdminSession -BaseUrl $script:AppBaseUrl)
 
+    Write-Step "checking tenant balance alert settings and encrypted webhook storage"
+    $DefaultBalanceAlert = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/settings/balance-alert"
+    Assert-True (-not [bool]$DefaultBalanceAlert.JSON.data.enabled) "balance alerts must default to disabled"
+    Assert-Near 10 ([double]$DefaultBalanceAlert.JSON.data.threshold) "default balance alert threshold"
+    Assert-Equal 21600 ([int]$DefaultBalanceAlert.JSON.data.cooldown_seconds) "default balance alert cooldown"
+    Assert-True (-not [bool]$DefaultBalanceAlert.JSON.data.webhook_configured) "balance alert webhook must default to unset"
+
+    $MissingBalanceWebhook = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/settings/balance-alert" -ExpectedStatus @(400) -Body @{
+        enabled = $true
+        threshold = 80
+        cooldown_seconds = 300
+        webhook_url = ""
+        clear_webhook = $false
+    }
+    Assert-Equal "WEBHOOK_REQUIRED" $MissingBalanceWebhook.JSON.error.code "enabled balance alerts require a webhook"
+    $InvalidBalanceWebhook = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/settings/balance-alert" -ExpectedStatus @(400) -Body @{
+        enabled = $false
+        threshold = 80
+        cooldown_seconds = 300
+        webhook_url = "https://example.test/cgi-bin/webhook/send?key=must-not-be-accepted"
+        clear_webhook = $false
+    }
+    Assert-Equal "INVALID_WECOM_WEBHOOK" $InvalidBalanceWebhook.JSON.error.code "balance alerts must only accept Enterprise WeChat webhooks"
+
+    $BalanceWebhookKey = "qa-webhook-key-$RunID"
+    $SavedBalanceAlert = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/settings/balance-alert" -Body @{
+        enabled = $false
+        threshold = 80
+        cooldown_seconds = 300
+        webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=$BalanceWebhookKey"
+        clear_webhook = $false
+    }
+    Assert-True ([bool]$SavedBalanceAlert.JSON.data.webhook_configured) "saved balance alert webhook state"
+    Assert-Near 80 ([double]$SavedBalanceAlert.JSON.data.threshold) "saved balance alert threshold"
+    Assert-True (-not $SavedBalanceAlert.Raw.Contains($BalanceWebhookKey)) "balance alert API must not echo the webhook key"
+    $StoredBalanceWebhook = Invoke-PsqlScalar -ConnectionUrl $AppDatabaseUrl -Sql "SELECT webhook_url_ciphertext FROM balance_alert_settings WHERE owner_id='$($Setup.JSON.data.id)'"
+    Assert-True ($StoredBalanceWebhook.StartsWith("v1:")) "balance alert webhook must use versioned encryption"
+    Assert-True (-not $StoredBalanceWebhook.Contains($BalanceWebhookKey)) "balance alert webhook key must not be stored in plaintext"
+
+    $ClearedBalanceAlert = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/settings/balance-alert" -Body @{
+        enabled = $false
+        threshold = 80
+        cooldown_seconds = 300
+        webhook_url = ""
+        clear_webhook = $true
+    }
+    Assert-True (-not [bool]$ClearedBalanceAlert.JSON.data.webhook_configured) "balance alert webhook clear"
+
     $SitePayload = @{
         name                           = "QA fixture"
         base_url                       = $MockBaseUrl
