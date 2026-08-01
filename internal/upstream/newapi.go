@@ -22,6 +22,8 @@ type NewAPIClient struct {
 	http          *http.Client
 }
 
+const newAPIBrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+
 type NewAPIGroupRate struct {
 	Group       string  `json:"group"`
 	Description string  `json:"description,omitempty"`
@@ -55,6 +57,11 @@ func (c *NewAPIClient) headers(request *http.Request) {
 	}
 	if c.cookie != "" {
 		request.Header.Set("Cookie", c.cookie)
+		// Some NewAPI forks protect dashboard endpoints with a browser-only
+		// check. Keep cookie-authenticated requests compatible without changing
+		// the Bearer/PAT request contract.
+		request.Header.Set("User-Agent", newAPIBrowserUserAgent)
+		request.Header.Set("Referer", c.baseURL+"/keys")
 	}
 	if c.userID != "" {
 		request.Header.Set("New-Api-User", c.userID)

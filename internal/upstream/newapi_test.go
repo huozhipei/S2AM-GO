@@ -144,12 +144,16 @@ func TestNormalizeNewAPICredentialRejectsInvalidInput(t *testing.T) {
 }
 
 func TestNewAPIClientSelfGroupsContractWithCookie(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/user/self/groups" {
 			t.Errorf("path = %q", r.URL.Path)
 		}
 		if r.Header.Get("Cookie") != "session=abc" || r.Header.Get("Authorization") != "" || r.Header.Get("New-Api-User") != "42" {
 			t.Errorf("headers = %#v", r.Header)
+		}
+		if r.Header.Get("User-Agent") != newAPIBrowserUserAgent || r.Header.Get("Referer") != server.URL+"/keys" {
+			t.Errorf("browser compatibility headers = %#v", r.Header)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"success": true,
@@ -172,6 +176,23 @@ func TestNewAPIClientSelfGroupsContractWithCookie(t *testing.T) {
 	}
 	if len(rates) != 2 || rates[0].Group != "default" || rates[1].Group != "vip" || rates[1].Rate != 0.8 {
 		t.Fatalf("rates = %#v", rates)
+	}
+}
+
+func TestNewAPIClientBearerDoesNotAddBrowserHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer pat-token" || r.Header.Get("User-Agent") == newAPIBrowserUserAgent || r.Header.Get("Referer") != "" {
+			t.Errorf("headers = %#v", r.Header)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"groups": map[string]any{"default": 1}}})
+	}))
+	defer server.Close()
+	client, err := NewNewAPIClient(server.URL, "pat-token", "", server.Client())
+	if err != nil {
+		t.Fatalf("NewNewAPIClient: %v", err)
+	}
+	if _, err := client.ListGroupRates(context.Background()); err != nil {
+		t.Fatalf("ListGroupRates: %v", err)
 	}
 }
 
