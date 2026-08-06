@@ -88,17 +88,18 @@ func (a *App) syncSite(ctx context.Context, siteID, ownerFilter, actorID, mode s
 			defaultProbeModel = "gpt-5.5"
 		}
 		err := tx.QueryRow(ctx, `
-			INSERT INTO upstream_accounts(id,site_id,remote_id,name,platform,account_type,remote_status,schedulable,priority,rate_multiplier,remote_updated_at,observed_source_base_url,source_type,probe_model,deleted_at,observed_at)
-			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL,now())
+			INSERT INTO upstream_accounts(id,site_id,remote_id,name,platform,account_type,remote_status,schedulable,priority,rate_multiplier,remote_updated_at,observed_source_base_url,observed_source_credential_fingerprint,source_type,probe_model,deleted_at,observed_at)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13,''),$14,$15,NULL,now())
 			ON CONFLICT(site_id,remote_id) DO UPDATE SET name=excluded.name,platform=excluded.platform,account_type=excluded.account_type,
 			 remote_status=excluded.remote_status,
-			 schedulable=CASE WHEN upstream_accounts.updated_at<=$17 THEN excluded.schedulable ELSE upstream_accounts.schedulable END,
+			 schedulable=CASE WHEN upstream_accounts.updated_at<=$19 THEN excluded.schedulable ELSE upstream_accounts.schedulable END,
 			 priority=excluded.priority,rate_multiplier=excluded.rate_multiplier,
 			 remote_updated_at=excluded.remote_updated_at,
-			 observed_source_base_url=CASE WHEN $15 THEN excluded.observed_source_base_url ELSE upstream_accounts.observed_source_base_url END,
-			 source_type=CASE WHEN NOT upstream_accounts.source_type_locked AND $16 THEN excluded.source_type ELSE upstream_accounts.source_type END,
+			 observed_source_base_url=CASE WHEN $16 THEN excluded.observed_source_base_url ELSE upstream_accounts.observed_source_base_url END,
+			 observed_source_credential_fingerprint=CASE WHEN $17 THEN excluded.observed_source_credential_fingerprint ELSE upstream_accounts.observed_source_credential_fingerprint END,
+			 source_type=CASE WHEN NOT upstream_accounts.source_type_locked AND $18 THEN excluded.source_type ELSE upstream_accounts.source_type END,
 			 deleted_at=NULL,observed_at=now(),updated_at=now()
-			RETURNING id`, localID, siteID, account.ID, account.Name, account.Platform, account.Type, statusText(account.Status), account.Schedulable, account.Priority, account.RateMultiplier, account.UpdatedAt, account.ObservedSourceBaseURL, initialSourceType, defaultProbeModel, account.ObservedSourceBaseURLKnown, detectedSourceType != "", inventoryStartedAt).Scan(&localID)
+			RETURNING id`, localID, siteID, account.ID, account.Name, account.Platform, account.Type, statusText(account.Status), account.Schedulable, account.Priority, account.RateMultiplier, account.UpdatedAt, account.ObservedSourceBaseURL, account.ObservedSourceCredentialFingerprint, initialSourceType, defaultProbeModel, account.ObservedSourceBaseURLKnown, account.ObservedSourceCredentialFingerprintKnown, detectedSourceType != "", inventoryStartedAt).Scan(&localID)
 		if err != nil {
 			return err
 		}

@@ -3,6 +3,8 @@ package upstream
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,20 +47,22 @@ type Sub2AccountGroup struct {
 }
 
 type Sub2Account struct {
-	ID                         int64              `json:"id"`
-	Name                       string             `json:"name"`
-	Platform                   string             `json:"platform"`
-	Type                       string             `json:"type"`
-	Status                     any                `json:"status"`
-	Schedulable                bool               `json:"schedulable"`
-	Priority                   int                `json:"priority"`
-	RateMultiplier             *float64           `json:"rate_multiplier"`
-	UpdatedAt                  *time.Time         `json:"updated_at"`
-	AccountGroups              []Sub2AccountGroup `json:"account_groups"`
-	SourceCredentialsPresent   bool               `json:"-"`
-	ObservedSourceBaseURLKnown bool               `json:"-"`
-	ObservedSourceBaseURL      *string            `json:"-"`
-	SourceTypeHint             string             `json:"-"`
+	ID                                       int64              `json:"id"`
+	Name                                     string             `json:"name"`
+	Platform                                 string             `json:"platform"`
+	Type                                     string             `json:"type"`
+	Status                                   any                `json:"status"`
+	Schedulable                              bool               `json:"schedulable"`
+	Priority                                 int                `json:"priority"`
+	RateMultiplier                           *float64           `json:"rate_multiplier"`
+	UpdatedAt                                *time.Time         `json:"updated_at"`
+	AccountGroups                            []Sub2AccountGroup `json:"account_groups"`
+	SourceCredentialsPresent                 bool               `json:"-"`
+	ObservedSourceBaseURLKnown               bool               `json:"-"`
+	ObservedSourceBaseURL                    *string            `json:"-"`
+	ObservedSourceCredentialFingerprintKnown bool               `json:"-"`
+	ObservedSourceCredentialFingerprint      string             `json:"-"`
+	SourceTypeHint                           string             `json:"-"`
 }
 
 func (a *Sub2Account) UnmarshalJSON(data []byte) error {
@@ -72,6 +76,8 @@ func (a *Sub2Account) UnmarshalJSON(data []byte) error {
 	a.SourceCredentialsPresent = false
 	a.ObservedSourceBaseURLKnown = false
 	a.ObservedSourceBaseURL = nil
+	a.ObservedSourceCredentialFingerprintKnown = false
+	a.ObservedSourceCredentialFingerprint = ""
 	a.SourceTypeHint = ""
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
@@ -82,7 +88,21 @@ func (a *Sub2Account) UnmarshalJSON(data []byte) error {
 	}
 	a.SourceCredentialsPresent = true
 	a.ObservedSourceBaseURLKnown, a.ObservedSourceBaseURL = observeSourceBaseURL(payload.Credentials)
+	a.ObservedSourceCredentialFingerprintKnown, a.ObservedSourceCredentialFingerprint = observeSourceCredentialFingerprint(payload.Credentials)
 	return nil
+}
+
+func observeSourceCredentialFingerprint(credentials json.RawMessage) (bool, string) {
+	trimmed := bytes.TrimSpace(credentials)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return false, ""
+	}
+	credential, ok := parseAccountUsageCredential(credentials)
+	if !ok {
+		return true, ""
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(credential.APIKey)))
+	return true, hex.EncodeToString(sum[:])
 }
 
 func observeSourceBaseURL(credentials json.RawMessage) (bool, *string) {
@@ -378,12 +398,19 @@ func (c *Sub2Client) fillMissingAccountSourceURLs(ctx context.Context, accounts 
 	apply := func(observations map[int64]sourceURLObservation) {
 		for accountID, observation := range observations {
 			index, ok := indexes[accountID]
-			if !ok || !observation.Known {
+			if !ok {
 				continue
 			}
-			accounts[index].SourceCredentialsPresent = true
-			accounts[index].ObservedSourceBaseURLKnown = true
-			accounts[index].ObservedSourceBaseURL = observation.URL
+			if observation.URLKnown {
+				accounts[index].SourceCredentialsPresent = true
+				accounts[index].ObservedSourceBaseURLKnown = true
+				accounts[index].ObservedSourceBaseURL = observation.URL
+			}
+			if observation.CredentialFingerprintKnown {
+				accounts[index].SourceCredentialsPresent = true
+				accounts[index].ObservedSourceCredentialFingerprintKnown = true
+				accounts[index].ObservedSourceCredentialFingerprint = observation.CredentialFingerprint
+			}
 		}
 	}
 	exportBatch := func(batch []int64) (map[int64]sourceURLObservation, error) {
@@ -440,8 +467,10 @@ func accountExportUnavailable(err error) bool {
 }
 
 type sourceURLObservation struct {
-	Known bool
-	URL   *string
+	URLKnown                   bool
+	URL                        *string
+	CredentialFingerprintKnown bool
+	CredentialFingerprint      string
 }
 
 type exportedAccountObservation struct {
@@ -526,9 +555,13 @@ func (c *Sub2Client) exportAccountSourceURLs(ctx context.Context, accountIDs []i
 		if _, ok := requested[item.ID]; !ok || item.Credentials == nil {
 			continue
 		}
-		known, observedURL := observeSourceBaseURL(item.Credentials)
-		if known {
-			result[item.ID] = sourceURLObservation{Known: true, URL: observedURL}
+		urlKnown, observedURL := observeSourceBaseURL(item.Credentials)
+		fingerprintKnown, fingerprint := observeSourceCredentialFingerprint(item.Credentials)
+		if urlKnown || fingerprintKnown {
+			result[item.ID] = sourceURLObservation{
+				URLKnown: urlKnown, URL: observedURL,
+				CredentialFingerprintKnown: fingerprintKnown, CredentialFingerprint: fingerprint,
+			}
 		}
 	}
 	if len(requested) > 1 && len(result) < len(requested) {

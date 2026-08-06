@@ -88,6 +88,29 @@ func TestQueryAccountBalanceFallsBackToCurrentSub2APIExport(t *testing.T) {
 	}
 }
 
+func TestSetBalanceCredentialFingerprintUsesDecryptedCredential(t *testing.T) {
+	cipher, err := secret.New([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCiphertext, err := cipher.Encrypt(" shared-token ", "account:a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondCiphertext, err := cipher.Encrypt("shared-token", "account:b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	application := &App{cipher: cipher}
+	first := accountBalanceWork{ID: "a", SourceType: "newapi", SourceCredentialCiphertext: firstCiphertext}
+	second := accountBalanceWork{ID: "b", SourceType: "newapi", SourceCredentialCiphertext: secondCiphertext}
+	application.setBalanceCredentialFingerprint(&first)
+	application.setBalanceCredentialFingerprint(&second)
+	if first.SourceCredentialFingerprint == "" || first.SourceCredentialFingerprint != second.SourceCredentialFingerprint {
+		t.Fatalf("fingerprints differ: %q != %q", first.SourceCredentialFingerprint, second.SourceCredentialFingerprint)
+	}
+}
+
 func newBalanceTestApp(t *testing.T, server *httptest.Server, remoteID int64) (*App, accountBalanceWork) {
 	t.Helper()
 	cipher, err := secret.New([]byte("0123456789abcdef0123456789abcdef"))

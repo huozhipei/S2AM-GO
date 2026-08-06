@@ -108,6 +108,10 @@ CREATE TABLE upstream_accounts (
       observed_source_base_url ~ '^https?://'
     )
   ),
+  observed_source_credential_fingerprint text CHECK (
+    observed_source_credential_fingerprint IS NULL OR
+    observed_source_credential_fingerprint ~ '^[0-9a-f]{64}$'
+  ),
   recharge_ratio numeric(20,8) NOT NULL DEFAULT 1 CHECK (recharge_ratio > 0),
   source_rate_multiplier numeric(20,8),
   source_rate_endpoint text,

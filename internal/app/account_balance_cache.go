@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -165,18 +167,26 @@ func dueAccountBalanceRefreshGroups(works []accountBalanceWork, snapshots map[st
 func accountBalanceCacheKey(work accountBalanceWork) string {
 	prefix := work.OwnerID + "|" + work.SourceType + "|"
 	var rawURL string
+	var credentialFingerprint string
 	if work.SourceType == "newapi" && work.SourceBaseURL != nil {
 		rawURL = *work.SourceBaseURL
+		credentialFingerprint = work.SourceCredentialFingerprint
 	} else if work.SourceType == "sub2api" && work.ObservedSourceBaseURL != nil {
 		rawURL = *work.ObservedSourceBaseURL
+		credentialFingerprint = work.ObservedSourceCredentialFingerprint
 	}
-	if canonical := canonicalBalanceSourceURL(rawURL, work.SourceType); canonical != "" {
-		return prefix + canonical
+	if canonical := canonicalBalanceSourceURL(rawURL, work.SourceType); canonical != "" && credentialFingerprint != "" {
+		return prefix + canonical + "|key:" + credentialFingerprint
 	}
 	if work.SourceType == "sub2api" {
 		return prefix + "admin:" + work.SiteID + ":" + strconv.FormatInt(work.RemoteID, 10)
 	}
 	return prefix + "account:" + work.ID
+}
+
+func balanceCredentialFingerprint(credential string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(credential)))
+	return hex.EncodeToString(sum[:])
 }
 
 func canonicalBalanceSourceURL(rawURL, sourceType string) string {
@@ -206,7 +216,7 @@ func canonicalBalanceSourceURL(rawURL, sourceType string) string {
 
 func (a *App) loadAllAccountBalanceWork(ctx context.Context) ([]accountBalanceWork, error) {
 	rows, err := a.db.Query(ctx, `
-		SELECT a.id::text,s.owner_id::text,a.site_id::text,s.name,s.base_url,s.api_key_ciphertext,a.remote_id,a.source_type,a.source_base_url,a.observed_source_base_url,a.source_credential_ciphertext,a.source_user_id
+		SELECT a.id::text,s.owner_id::text,a.site_id::text,s.name,s.base_url,s.api_key_ciphertext,a.remote_id,a.source_type,a.source_base_url,a.observed_source_base_url,COALESCE(a.observed_source_credential_fingerprint,''),a.source_credential_ciphertext,a.source_user_id
 		FROM upstream_accounts a JOIN sites s ON s.id=a.site_id
 		WHERE a.deleted_at IS NULL
 		ORDER BY s.owner_id,a.site_id,a.id`)
@@ -220,13 +230,14 @@ func (a *App) loadAllAccountBalanceWork(ctx context.Context) ([]accountBalanceWo
 		var sourceCredential *string
 		if err := rows.Scan(
 			&work.ID, &work.OwnerID, &work.SiteID, &work.SiteName, &work.SiteBaseURL, &work.SiteAPIKeyCiphertext, &work.RemoteID,
-			&work.SourceType, &work.SourceBaseURL, &work.ObservedSourceBaseURL, &sourceCredential, &work.SourceUserID,
+			&work.SourceType, &work.SourceBaseURL, &work.ObservedSourceBaseURL, &work.ObservedSourceCredentialFingerprint, &sourceCredential, &work.SourceUserID,
 		); err != nil {
 			return nil, err
 		}
 		if sourceCredential != nil {
 			work.SourceCredentialCiphertext = *sourceCredential
 		}
+		a.setBalanceCredentialFingerprint(&work)
 		works = append(works, work)
 	}
 	return works, rows.Err()

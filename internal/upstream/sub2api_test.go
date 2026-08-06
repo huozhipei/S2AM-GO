@@ -134,6 +134,9 @@ func TestSub2ClientObservesCredentialBaseURLsAndUsesExportFallback(t *testing.T)
 	if !accounts[1].SourceCredentialsPresent || !accounts[1].ObservedSourceBaseURLKnown || accounts[1].ObservedSourceBaseURL != nil {
 		t.Fatalf("explicit null observation = %#v", accounts[1])
 	}
+	if !accounts[1].ObservedSourceCredentialFingerprintKnown || accounts[1].ObservedSourceCredentialFingerprint != "" {
+		t.Fatalf("explicit null credential must clear the fingerprint: %#v", accounts[1])
+	}
 	if !accounts[2].ObservedSourceBaseURLKnown || accounts[2].ObservedSourceBaseURL == nil || *accounts[2].ObservedSourceBaseURL != "https://inline.example/v1" {
 		t.Fatalf("inline observation = %#v", accounts[2])
 	}
@@ -146,6 +149,9 @@ func TestSub2ClientObservesCredentialBaseURLsAndUsesExportFallback(t *testing.T)
 	}
 	if bytes.Contains(encoded, []byte(secret)) || bytes.Contains(encoded, []byte("api_key")) || bytes.Contains(encoded, []byte("credentials")) {
 		t.Fatalf("serialized accounts leaked credentials: %s", encoded)
+	}
+	if !accounts[2].ObservedSourceCredentialFingerprintKnown || accounts[2].ObservedSourceCredentialFingerprint == "" || accounts[2].ObservedSourceCredentialFingerprint == secret {
+		t.Fatalf("credential fingerprint was not captured safely: %#v", accounts[2])
 	}
 }
 

@@ -41,6 +41,7 @@ The account page loads balances in bounded batches:
 - NewAPI accounts use the encrypted source URL, credential, and optional `New-Api-User`, preferring subscription data and falling back to the current-user endpoint.
 - Remaining, used, total, plan, unit, status, and endpoint details are normalized for the UI.
 - Raw credentials never leave the backend and are never serialized into API responses.
+- Balance snapshots are grouped by normalized URL plus access key. The database stores only a one-way key fingerprint, so the same URL with different keys remains isolated.
 - Batch size, export concurrency, query concurrency, and timeouts are bounded.
 
 Each user can configure one workspace-wide balance threshold, Enterprise WeChat group-robot webhook, and notification cooldown from the Alerts page. After refreshing balance snapshots, the backend compares the threshold in each upstream's original balance unit and sends one aggregated `markdown` message listing all low-balance accounts. PostgreSQL claims the cooldown window atomically, so multiple S2AM-GO instances cannot send duplicate automatic alerts for the same user during one cooldown. Webhook URLs are encrypted with AES-256-GCM and neither the URL nor robot key is echoed by the API. A separate test action verifies the saved webhook.

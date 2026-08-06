@@ -23,18 +23,20 @@ type accountBalancesInput struct {
 }
 
 type accountBalanceWork struct {
-	ID                         string
-	OwnerID                    string
-	SiteID                     string
-	SiteName                   string
-	SiteBaseURL                string
-	SiteAPIKeyCiphertext       string
-	RemoteID                   int64
-	SourceType                 string
-	SourceBaseURL              *string
-	ObservedSourceBaseURL      *string
-	SourceCredentialCiphertext string
-	SourceUserID               *string
+	ID                                  string
+	OwnerID                             string
+	SiteID                              string
+	SiteName                            string
+	SiteBaseURL                         string
+	SiteAPIKeyCiphertext                string
+	RemoteID                            int64
+	SourceType                          string
+	SourceBaseURL                       *string
+	ObservedSourceBaseURL               *string
+	ObservedSourceCredentialFingerprint string
+	SourceCredentialCiphertext          string
+	SourceCredentialFingerprint         string
+	SourceUserID                        *string
 }
 
 type accountBalanceResult struct {
@@ -129,7 +131,7 @@ func normalizeBalanceAccountIDs(raw []string) ([]string, *apiError) {
 
 func (a *App) loadAccountBalanceWork(ctx context.Context, ownerID string, accountIDs []string) ([]accountBalanceWork, error) {
 	rows, err := a.db.Query(ctx, `
-		SELECT a.id::text,s.owner_id::text,a.site_id::text,s.name,s.base_url,s.api_key_ciphertext,a.remote_id,a.source_type,a.source_base_url,a.observed_source_base_url,a.source_credential_ciphertext,a.source_user_id
+		SELECT a.id::text,s.owner_id::text,a.site_id::text,s.name,s.base_url,s.api_key_ciphertext,a.remote_id,a.source_type,a.source_base_url,a.observed_source_base_url,COALESCE(a.observed_source_credential_fingerprint,''),a.source_credential_ciphertext,a.source_user_id
 		FROM upstream_accounts a JOIN sites s ON s.id=a.site_id
 		WHERE s.owner_id=$1 AND a.deleted_at IS NULL
 		  AND a.id=ANY(string_to_array($2, ',')::uuid[])`, ownerID, strings.Join(accountIDs, ","))
@@ -143,13 +145,14 @@ func (a *App) loadAccountBalanceWork(ctx context.Context, ownerID string, accoun
 		var sourceCredential *string
 		if err := rows.Scan(
 			&work.ID, &work.OwnerID, &work.SiteID, &work.SiteName, &work.SiteBaseURL, &work.SiteAPIKeyCiphertext, &work.RemoteID,
-			&work.SourceType, &work.SourceBaseURL, &work.ObservedSourceBaseURL, &sourceCredential, &work.SourceUserID,
+			&work.SourceType, &work.SourceBaseURL, &work.ObservedSourceBaseURL, &work.ObservedSourceCredentialFingerprint, &sourceCredential, &work.SourceUserID,
 		); err != nil {
 			return nil, err
 		}
 		if sourceCredential != nil {
 			work.SourceCredentialCiphertext = *sourceCredential
 		}
+		a.setBalanceCredentialFingerprint(&work)
 		byID[work.ID] = work
 	}
 	if err := rows.Err(); err != nil {
@@ -162,6 +165,16 @@ func (a *App) loadAccountBalanceWork(ctx context.Context, ownerID string, accoun
 		}
 	}
 	return ordered, nil
+}
+
+func (a *App) setBalanceCredentialFingerprint(work *accountBalanceWork) {
+	if work.SourceType != "newapi" || work.SourceCredentialCiphertext == "" {
+		return
+	}
+	credential, err := a.cipher.Decrypt(work.SourceCredentialCiphertext, "account:"+work.ID)
+	if err == nil {
+		work.SourceCredentialFingerprint = balanceCredentialFingerprint(credential)
+	}
 }
 
 func (a *App) queryAccountBalance(ctx context.Context, work accountBalanceWork) upstream.BalanceResult {
