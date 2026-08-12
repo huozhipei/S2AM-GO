@@ -161,6 +161,7 @@ export interface Account {
   probe_interval_seconds: number;
   probe_timeout_seconds: number;
   failure_threshold: number;
+  recovery_success_threshold: number;
   probe_model?: string;
   rate_sync_enabled: boolean;
   rate_sync_interval_seconds: number;
@@ -183,6 +184,7 @@ export interface Account {
   guard_holding: boolean;
   health_state: HealthState;
   consecutive_failures: number;
+  consecutive_recovery_successes: number;
   managed_hold: boolean;
   last_probe_at?: string;
   last_probe_latency_ms?: number;
@@ -207,6 +209,7 @@ export interface AccountSettingsInput {
   probe_interval_seconds: number;
   probe_timeout_seconds: number;
   failure_threshold: number;
+  recovery_success_threshold: number;
   probe_model: string | null;
   rate_sync_enabled: boolean;
   rate_sync_interval_seconds: number;
@@ -222,6 +225,35 @@ export interface AccountSettingsInput {
   guard_enabled: boolean;
   guard_operator: "gt" | "gte";
   guard_priority: number;
+}
+
+export interface BulkAccountSettingsInput {
+  account_ids: string[];
+  health?: {
+    enabled: boolean;
+    probe_interval_seconds: number;
+    probe_timeout_seconds: number;
+    failure_threshold: number;
+    recovery_success_threshold: number;
+    probe_model: string | null;
+  };
+  rate_sync?: {
+    enabled: boolean;
+    interval_seconds: number;
+  };
+  priority?: {
+    enabled: boolean;
+  };
+  guard?: {
+    enabled: boolean;
+    operator: "gt" | "gte";
+    priority: number;
+  };
+}
+
+export interface BulkAccountSettingsResponse {
+  accounts: Account[];
+  updated_count: number;
 }
 
 export interface AuditEvent {

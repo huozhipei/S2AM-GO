@@ -90,6 +90,7 @@ CREATE TABLE upstream_accounts (
   probe_interval_seconds integer NOT NULL DEFAULT 30 CHECK (probe_interval_seconds BETWEEN 10 AND 86400),
   probe_timeout_seconds integer NOT NULL DEFAULT 7 CHECK (probe_timeout_seconds BETWEEN 3 AND 600),
   failure_threshold integer NOT NULL DEFAULT 2 CHECK (failure_threshold BETWEEN 1 AND 100),
+  recovery_success_threshold integer NOT NULL DEFAULT 1 CHECK (recovery_success_threshold BETWEEN 1 AND 100),
   probe_model text,
 
   rate_sync_enabled boolean NOT NULL DEFAULT false,
@@ -125,6 +126,7 @@ CREATE TABLE upstream_accounts (
 
   health_state text NOT NULL DEFAULT 'unknown' CHECK (health_state IN ('unknown', 'healthy', 'failing', 'paused')),
   consecutive_failures integer NOT NULL DEFAULT 0,
+  consecutive_recovery_successes integer NOT NULL DEFAULT 0 CHECK (consecutive_recovery_successes >= 0),
   managed_hold boolean NOT NULL DEFAULT false,
   probe_sequence bigint NOT NULL DEFAULT 0 CHECK (probe_sequence >= 0),
   applied_probe_sequence bigint NOT NULL DEFAULT 0 CHECK (applied_probe_sequence >= 0 AND applied_probe_sequence <= probe_sequence),

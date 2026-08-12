@@ -73,6 +73,7 @@ func (a *App) Router() http.Handler {
 			protected.Get("/accounts", a.wrap(a.listAccounts))
 			protected.Get("/accounts/filter-options", a.wrap(a.accountFilterOptions))
 			protected.Post("/accounts/balances", a.wrap(a.accountBalancesHandler))
+			protected.Patch("/accounts/bulk-settings", a.wrap(a.bulkUpdateAccountSettings))
 			protected.Route("/accounts/{accountID}", func(account chi.Router) {
 				account.Put("/settings", a.wrap(a.updateAccountSettings))
 				account.Put("/scheduling", a.wrap(a.updateAccountScheduling))

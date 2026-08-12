@@ -6,6 +6,7 @@ import {
   Gauge,
   Layers3,
   HeartPulse,
+  ListChecks,
   ListFilter,
   Pencil,
   Play,
@@ -21,7 +22,19 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { api, errorMessage, json } from "../api";
 import { effectiveSourceBaseURL, formatDate, formatPercent, formatRate, settingsFromAccount } from "../lib";
-import type { Account, AccountBalance, AccountSettingsInput, FailureReason, HealthState, ProbeModel, Site, SourceGroup, SourceType } from "../types";
+import type {
+  Account,
+  AccountBalance,
+  AccountSettingsInput,
+  BulkAccountSettingsInput,
+  BulkAccountSettingsResponse,
+  FailureReason,
+  HealthState,
+  ProbeModel,
+  Site,
+  SourceGroup,
+  SourceType,
+} from "../types";
 import {
   Badge,
   Button,
@@ -72,6 +85,8 @@ export function AccountsPage() {
   const [balanceError, setBalanceError] = useState("");
   const balanceRequestSequence = useRef(0);
   const [editing, setEditing] = useState<Account | null>(null);
+  const [selectedIDs, setSelectedIDs] = useState<string[]>([]);
+  const [bulkEditing, setBulkEditing] = useState(false);
   const [busy, setBusy] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const { toast } = useToast();
@@ -155,9 +170,24 @@ export function AccountsPage() {
     return () => window.clearInterval(timer);
   }, [accounts, loadBalances]);
 
+  useEffect(() => {
+    if (!accounts) return;
+    const visibleIDs = new Set(accounts.map((account) => account.id));
+    setSelectedIDs((current) => {
+      const next = current.filter((accountID) => visibleIDs.has(accountID));
+      return next.length === current.length ? current : next;
+    });
+  }, [accounts]);
+
   function replaceAccount(updated: Account) {
     setAccounts((current) => current?.map((item) => item.id === updated.id ? updated : item) ?? null);
     setEditing((current) => current?.id === updated.id ? updated : current);
+  }
+
+  function toggleAccountSelection(accountID: string, selected: boolean) {
+    setSelectedIDs((current) => selected
+      ? current.includes(accountID) ? current : [...current, accountID]
+      : current.filter((item) => item !== accountID));
   }
 
   async function quickToggle(account: Account, key: ToggleKey, value: boolean) {
@@ -223,6 +253,9 @@ export function AccountsPage() {
   if (!accounts) return <ErrorState message={error} retry={() => void loadAccounts()} />;
 
   const filtersActive = Boolean(search || siteID || state !== "all" || platform || groupID);
+  const selectedIDSet = new Set(selectedIDs);
+  const selectedAccounts = accounts.filter((account) => selectedIDSet.has(account.id));
+  const allSelected = accounts.length > 0 && selectedAccounts.length === accounts.length;
   const visibleInvalidSourceAccounts = accounts.filter((account) => account.source_type === "newapi" && account.source_credential_state === "invalid");
   const invalidSourceCredentialCount = Math.max(filterOptions.invalid_source_credentials, visibleInvalidSourceAccounts.length);
 
@@ -296,8 +329,28 @@ export function AccountsPage() {
             ...filterOptions.groups.map((group) => ({ value: group.id, label: group.name, description: group.site_name })),
           ]}
         />
+        <label className="account-mobile-select-all">
+          <SelectionCheckbox
+            checked={allSelected}
+            indeterminate={selectedAccounts.length > 0 && !allSelected}
+            label={allSelected ? "取消选择全部账号" : "选择全部账号"}
+            onChange={(selected) => setSelectedIDs(selected ? accounts.map((account) => account.id) : [])}
+          />
+          <span>全选当前</span>
+        </label>
         <span className="result-count">{accounts.length} 个账号</span>
       </div>
+
+      {selectedAccounts.length ? (
+        <div className="account-bulk-bar" role="region" aria-label="批量账号操作">
+          <strong>已选择 {selectedAccounts.length} 个账号</strong>
+          <span>{new Set(selectedAccounts.map((account) => account.site_id)).size} 个站点</span>
+          <div>
+            <Button size="sm" onClick={() => setSelectedIDs([])}>清除选择</Button>
+            <Button size="sm" variant="primary" onClick={() => setBulkEditing(true)}><ListChecks size={15} />批量编辑</Button>
+          </div>
+        </div>
+      ) : null}
 
       {error ? <div className="inline-alert"><CircleAlert size={16} /><span>{error}</span></div> : null}
 
@@ -313,15 +366,28 @@ export function AccountsPage() {
       ) : (
         <div className="account-table" role="table" aria-label="账号列表">
           <div className="account-table-head" role="row">
-            <span>账号</span><span>探测</span><span>倍率</span><span>余额</span><span>优先级</span><span>自动化</span><span className="sr-only">操作</span>
+            <span className="account-select-heading">
+              <SelectionCheckbox
+                checked={allSelected}
+                indeterminate={selectedAccounts.length > 0 && !allSelected}
+                label={allSelected ? "取消选择全部账号" : "选择全部账号"}
+                onChange={(selected) => setSelectedIDs(selected ? accounts.map((account) => account.id) : [])}
+              />
+              账号
+            </span><span>探测</span><span>倍率</span><span>余额</span><span>优先级</span><span>自动化</span><span className="sr-only">操作</span>
           </div>
           {accounts.map((account) => {
             const sourceBaseURL = effectiveSourceBaseURL(account);
             const sourceCredentialInvalid = account.source_type === "newapi" && account.source_credential_state === "invalid";
             return (
-            <article className={cx("account-row", account.last_failure_reason === "BALANCE" && "account-row-balance", sourceCredentialInvalid && "account-row-source-auth-error")} role="row" key={account.id}>
+            <article className={cx("account-row", selectedIDSet.has(account.id) && "account-row-selected", account.last_failure_reason === "BALANCE" && "account-row-balance", sourceCredentialInvalid && "account-row-source-auth-error")} role="row" key={account.id}>
               <div className="account-identity" role="cell">
                 <div className="account-name-line">
+                  <SelectionCheckbox
+                    checked={selectedIDSet.has(account.id)}
+                    label={`${selectedIDSet.has(account.id) ? "取消选择" : "选择"}账号 ${account.name}`}
+                    onChange={(selected) => toggleAccountSelection(account.id, selected)}
+                  />
                   {sourceBaseURL ? (
                     <a className="account-source-link" href={sourceBaseURL} target="_blank" rel="noopener noreferrer" title={sourceBaseURL}>
                       <strong title={account.name}>{account.name}</strong>
@@ -352,6 +418,7 @@ export function AccountsPage() {
                 <HealthBadge state={account.health_state} />
                 <AccountUptime account={account} />
                 <small>{account.last_probe_latency_ms != null ? `${account.last_probe_latency_ms} ms` : formatDate(account.last_probe_at)}</small>
+                {account.managed_hold && account.consecutive_recovery_successes > 0 ? <small>连续正常 {account.consecutive_recovery_successes}/{account.recovery_success_threshold} 次</small> : null}
                 {account.consecutive_failures > 0 ? <small className="danger-text">连续失败 {account.consecutive_failures} 次</small> : null}
                 {account.last_failure_reason ? <small className="danger-text">{failureReasonLabel(account.last_failure_reason)}{account.last_failure_http_status ? ` · HTTP ${account.last_failure_http_status}` : ""}</small> : null}
               </div>
@@ -396,7 +463,277 @@ export function AccountsPage() {
         onClose={() => setEditing(null)}
         onSaved={(updated) => { replaceAccount(updated); setEditing(null); void Promise.all([loadFilterOptions(), loadBalances([updated], true)]); }}
       />
+      <BulkAccountSettingsModal
+        accounts={selectedAccounts}
+        open={bulkEditing && selectedAccounts.length > 0}
+        onClose={() => setBulkEditing(false)}
+        onSaved={(updated) => {
+          const byID = new Map(updated.map((account) => [account.id, account]));
+          setAccounts((current) => current?.map((account) => byID.get(account.id) ?? account) ?? null);
+          setSelectedIDs([]);
+          setBulkEditing(false);
+          void Promise.all([loadFilterOptions(), loadBalances(updated, true)]);
+        }}
+      />
     </div>
+  );
+}
+
+function SelectionCheckbox({ checked, indeterminate = false, label, disabled, onChange }: {
+  checked: boolean;
+  indeterminate?: boolean;
+  label: string;
+  disabled?: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (inputRef.current) inputRef.current.indeterminate = indeterminate;
+  }, [indeterminate]);
+
+  return (
+    <input
+      ref={inputRef}
+      className="selection-checkbox"
+      type="checkbox"
+      checked={checked}
+      disabled={disabled}
+      aria-label={label}
+      title={label}
+      onChange={(event) => onChange(event.target.checked)}
+    />
+  );
+}
+
+type BulkSectionKey = "health" | "rateSync" | "priority" | "guard";
+
+interface BulkSettingsValues {
+  health_enabled: boolean;
+  probe_interval_seconds: number;
+  probe_timeout_seconds: number;
+  failure_threshold: number;
+  recovery_success_threshold: number;
+  probe_model: string;
+  rate_sync_enabled: boolean;
+  rate_sync_interval_seconds: number;
+  priority_enabled: boolean;
+  guard_enabled: boolean;
+  guard_operator: "gt" | "gte";
+  guard_priority: number;
+}
+
+function bulkSettingsFromAccount(account: Account): BulkSettingsValues {
+  return {
+    health_enabled: account.health_enabled,
+    probe_interval_seconds: account.probe_interval_seconds,
+    probe_timeout_seconds: account.probe_timeout_seconds,
+    failure_threshold: account.failure_threshold,
+    recovery_success_threshold: account.recovery_success_threshold,
+    probe_model: account.probe_model ?? "",
+    rate_sync_enabled: account.rate_sync_enabled,
+    rate_sync_interval_seconds: account.rate_sync_interval_seconds,
+    priority_enabled: account.priority_enabled,
+    guard_enabled: account.guard_enabled,
+    guard_operator: account.guard_operator,
+    guard_priority: account.guard_priority,
+  };
+}
+
+function BulkAccountSettingsModal({ accounts, open, onClose, onSaved }: {
+  accounts: Account[];
+  open: boolean;
+  onClose: () => void;
+  onSaved: (accounts: Account[]) => void;
+}) {
+  const [values, setValues] = useState<BulkSettingsValues | null>(null);
+  const [applied, setApplied] = useState<Record<BulkSectionKey, boolean>>({ health: false, rateSync: false, priority: false, guard: false });
+  const [saving, setSaving] = useState(false);
+  const { toast } = useToast();
+  const accountKey = accounts.map((account) => account.id).join(",");
+
+  useEffect(() => {
+    if (!open || accounts.length === 0) {
+      setValues(null);
+      return;
+    }
+    setValues(bulkSettingsFromAccount(accounts[0]));
+    setApplied({ health: false, rateSync: false, priority: false, guard: false });
+  }, [accountKey, open]);
+
+  if (!values) {
+    return null;
+  }
+
+  const siteCount = new Set(accounts.map((account) => account.site_id)).size;
+  const anyApplied = Object.values(applied).some(Boolean);
+  const healthMixed = !accounts.every((account) =>
+    account.health_enabled === accounts[0].health_enabled
+    && account.probe_interval_seconds === accounts[0].probe_interval_seconds
+    && account.probe_timeout_seconds === accounts[0].probe_timeout_seconds
+    && account.failure_threshold === accounts[0].failure_threshold
+    && account.recovery_success_threshold === accounts[0].recovery_success_threshold
+    && (account.probe_model ?? "") === (accounts[0].probe_model ?? ""));
+  const rateSyncMixed = !accounts.every((account) => account.rate_sync_enabled === accounts[0].rate_sync_enabled && account.rate_sync_interval_seconds === accounts[0].rate_sync_interval_seconds);
+  const priorityMixed = !accounts.every((account) => account.priority_enabled === accounts[0].priority_enabled);
+  const guardMixed = !accounts.every((account) => account.guard_enabled === accounts[0].guard_enabled && account.guard_operator === accounts[0].guard_operator && account.guard_priority === accounts[0].guard_priority);
+
+  function update<K extends keyof BulkSettingsValues>(key: K, value: BulkSettingsValues[K]) {
+    setValues((current) => current ? { ...current, [key]: value } : current);
+  }
+
+  function setSection(section: BulkSectionKey, checked: boolean) {
+    setApplied((current) => ({ ...current, [section]: checked }));
+  }
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    const submittedValues = values;
+    if (!anyApplied || !submittedValues) return;
+    const input: BulkAccountSettingsInput = { account_ids: accounts.map((account) => account.id) };
+    if (applied.health) {
+      input.health = {
+        enabled: submittedValues.health_enabled,
+        probe_interval_seconds: submittedValues.probe_interval_seconds,
+        probe_timeout_seconds: submittedValues.probe_timeout_seconds,
+        failure_threshold: submittedValues.failure_threshold,
+        recovery_success_threshold: submittedValues.recovery_success_threshold,
+        probe_model: submittedValues.probe_model.trim() || null,
+      };
+    }
+    if (applied.rateSync) {
+      input.rate_sync = {
+        enabled: submittedValues.rate_sync_enabled,
+        interval_seconds: submittedValues.rate_sync_interval_seconds,
+      };
+    }
+    if (applied.priority) input.priority = { enabled: submittedValues.priority_enabled };
+    if (applied.guard) {
+      input.guard = {
+        enabled: submittedValues.guard_enabled,
+        operator: submittedValues.guard_operator,
+        priority: submittedValues.guard_priority,
+      };
+    }
+    setSaving(true);
+    try {
+      const response = await api<BulkAccountSettingsResponse>("/accounts/bulk-settings", {
+        method: "PATCH",
+        ...json(input),
+      });
+      onSaved(response.accounts);
+      toast(`已批量更新 ${response.updated_count} 个账号`, "success");
+    } catch (cause) {
+      toast(errorMessage(cause), "error");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      title="批量编辑账号"
+      description={`已选择 ${accounts.length} 个账号 · ${siteCount} 个站点`}
+      onClose={() => !saving && onClose()}
+      width="lg"
+      footer={
+        <>
+          <Button onClick={onClose} disabled={saving}>取消</Button>
+          <Button variant="primary" type="submit" form="bulk-account-settings-form" loading={saving} disabled={!anyApplied}>应用到所选账号</Button>
+        </>
+      }
+    >
+      <form id="bulk-account-settings-form" className="settings-form bulk-settings-form" onSubmit={save}>
+        <BulkAutomationSection
+          icon={<HeartPulse size={17} />}
+          title="账号测活"
+          meta={applied.health ? (values.health_enabled ? `每 ${values.probe_interval_seconds} 秒` : "将停用") : healthMixed ? "当前值不一致" : "当前值一致"}
+          applied={applied.health}
+          onApply={(checked) => setSection("health", checked)}
+        >
+          <div className="setting-inline"><span>启用账号测活</span><Switch checked={values.health_enabled} onChange={(checked) => update("health_enabled", checked)} label="启用账号测活" /></div>
+          <div className="form-grid four">
+            <Field label="探测间隔" hint="10 至 86400 秒"><NumberInput value={values.probe_interval_seconds} min={10} max={86400} onChange={(value) => update("probe_interval_seconds", value)} /></Field>
+            <Field label="超时时间" hint="3 至 600 秒"><NumberInput value={values.probe_timeout_seconds} min={3} max={600} onChange={(value) => update("probe_timeout_seconds", value)} /></Field>
+            <Field label="失败阈值" hint="达到后暂停调度"><NumberInput value={values.failure_threshold} min={1} max={100} onChange={(value) => update("failure_threshold", value)} /></Field>
+            <Field label="恢复成功阈值" hint="连续正常后恢复调度"><NumberInput value={values.recovery_success_threshold} min={1} max={100} onChange={(value) => update("recovery_success_threshold", value)} /></Field>
+            <Field className="probe-model-field" label="探测模型" hint="留空使用各上游默认"><Input value={values.probe_model} maxLength={200} onChange={(event) => update("probe_model", event.target.value)} /></Field>
+          </div>
+        </BulkAutomationSection>
+
+        <BulkAutomationSection
+          icon={<RefreshCw size={17} />}
+          title="倍率同步"
+          meta={applied.rateSync ? (values.rate_sync_enabled ? `每 ${values.rate_sync_interval_seconds} 秒` : "将停用") : rateSyncMixed ? "当前值不一致" : "当前值一致"}
+          applied={applied.rateSync}
+          onApply={(checked) => setSection("rateSync", checked)}
+        >
+          <div className="setting-inline"><span>启用倍率同步</span><Switch checked={values.rate_sync_enabled} onChange={(checked) => update("rate_sync_enabled", checked)} label="启用倍率同步" /></div>
+          <div className="form-grid two">
+            <Field label="同步间隔" hint="30 秒至 7 天"><NumberInput value={values.rate_sync_interval_seconds} min={30} max={604800} onChange={(value) => update("rate_sync_interval_seconds", value)} /></Field>
+            <Field label="倍率源配置" hint="不会批量覆盖账号专属信息">
+              <div className="source-summary"><Gauge size={16} /><span>地址、凭据、分组及换算倍率保持不变</span></div>
+            </Field>
+          </div>
+        </BulkAutomationSection>
+
+        <BulkAutomationSection
+          icon={<ArrowDownUp size={17} />}
+          title="全局优先级排序"
+          meta={applied.priority ? (values.priority_enabled ? "将启用" : "将停用") : priorityMixed ? "当前值不一致" : "当前值一致"}
+          applied={applied.priority}
+          onApply={(checked) => setSection("priority", checked)}
+        >
+          <div className="setting-inline"><span>启用全局优先级排序</span><Switch checked={values.priority_enabled} onChange={(checked) => update("priority_enabled", checked)} label="启用全局优先级排序" /></div>
+          <div className="source-summary"><SlidersHorizontal size={16} /><span>按各账号倍率参与所属站点的全局排序</span></div>
+        </BulkAutomationSection>
+
+        <BulkAutomationSection
+          icon={<ShieldCheck size={17} />}
+          title="分组倍率保护"
+          meta={applied.guard ? (values.guard_enabled ? `目标优先级 ${values.guard_priority}` : "将停用") : guardMixed ? "当前值不一致" : "当前值一致"}
+          applied={applied.guard}
+          onApply={(checked) => setSection("guard", checked)}
+        >
+          <div className="setting-inline"><span>启用分组倍率保护</span><Switch checked={values.guard_enabled} onChange={(checked) => update("guard_enabled", checked)} label="启用分组倍率保护" /></div>
+          <div className="form-grid two">
+            <Field label="触发条件">
+              <div className="segmented" role="group" aria-label="分组倍率保护触发条件">
+                <button type="button" className={values.guard_operator === "gt" ? "active" : ""} onClick={() => update("guard_operator", "gt")}>账号倍率 &gt; 分组倍率</button>
+                <button type="button" className={values.guard_operator === "gte" ? "active" : ""} onClick={() => update("guard_operator", "gte")}>账号倍率 ≥ 分组倍率</button>
+              </div>
+            </Field>
+            <Field label="保护优先级" hint="0 至 1000000"><NumberInput value={values.guard_priority} min={0} max={1_000_000} onChange={(value) => update("guard_priority", value)} /></Field>
+          </div>
+        </BulkAutomationSection>
+      </form>
+    </Modal>
+  );
+}
+
+function BulkAutomationSection({ icon, title, meta, applied, onApply, children }: {
+  icon: React.ReactNode;
+  title: string;
+  meta: string;
+  applied: boolean;
+  onApply: (checked: boolean) => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className={cx("automation-section", "bulk-automation-section", !applied && "bulk-automation-section-off")}>
+      <header>
+        <span className="automation-section-icon">{icon}</span>
+        <div><h3>{title}</h3><span>{meta}</span></div>
+        <label className="bulk-apply-toggle">
+          <SelectionCheckbox checked={applied} label={`应用${title}设置`} onChange={onApply} />
+          <span>应用</span>
+        </label>
+      </header>
+      <fieldset disabled={!applied} className="bulk-section-fields">
+        <div className="automation-section-body">{children}</div>
+      </fieldset>
+    </section>
   );
 }
 
@@ -642,7 +979,8 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
               <Field label="探测间隔" hint="10 至 86400 秒"><NumberInput value={values.probe_interval_seconds} min={10} max={86400} onChange={(value) => update("probe_interval_seconds", value)} /></Field>
               <Field label="超时时间" hint="3 至 600 秒"><NumberInput value={values.probe_timeout_seconds} min={3} max={600} onChange={(value) => update("probe_timeout_seconds", value)} /></Field>
               <Field label="失败阈值" hint="达到后暂停调度"><NumberInput value={values.failure_threshold} min={1} max={100} onChange={(value) => update("failure_threshold", value)} /></Field>
-              <Field label="探测模型" hint="OpenAI 默认 gpt-5.5；留空使用上游默认">
+              <Field label="恢复成功阈值" hint="连续正常后恢复调度"><NumberInput value={values.recovery_success_threshold} min={1} max={100} onChange={(value) => update("recovery_success_threshold", value)} /></Field>
+              <Field className="probe-model-field" label="探测模型" hint="OpenAI 默认 gpt-5.5；留空使用上游默认">
                 <Combobox
                   value={values.probe_model ?? ""}
                   onChange={(model) => update("probe_model", model || null)}

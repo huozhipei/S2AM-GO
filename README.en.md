@@ -24,10 +24,10 @@ This edition intentionally removes the old "smart scheduling" behavior. It does 
 
 ### Health checks and managed recovery
 
-- Independent per-account controls for probe interval, timeout, failure threshold, and test model.
+- Independent per-account controls for probe interval, timeout, failure threshold, recovery-success threshold, and test model.
 - Network failures, upstream failures, and timeouts count toward the configured threshold.
 - S2AM-GO pauses an account only when it is still schedulable and records ownership with `managed_hold=true`.
-- Managed accounts continue recovery probes and are re-enabled after a successful probe.
+- Managed accounts continue recovery probes and are re-enabled only after the configured number of consecutive successful probes. The default is `1`; any failed probe resets recovery progress.
 - Accounts paused manually are never claimed or re-enabled automatically.
 - Manual scheduling remains independent from health automation.
 

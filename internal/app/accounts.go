@@ -21,14 +21,16 @@ import (
 
 const accountUptimeWindowSize = 60
 
+const maxBulkAccountIDs = 2000
+
 var accountSelect = fmt.Sprintf(`
 	SELECT a.id,a.site_id,s.name,a.remote_id,a.name,a.platform,a.account_type,a.remote_status,a.schedulable,a.priority,a.rate_multiplier,
-	       a.health_enabled,a.probe_interval_seconds,a.probe_timeout_seconds,a.failure_threshold,a.probe_model,
+	       a.health_enabled,a.probe_interval_seconds,a.probe_timeout_seconds,a.failure_threshold,a.recovery_success_threshold,a.probe_model,
 	       a.rate_sync_enabled,a.rate_sync_interval_seconds,a.source_type,a.source_base_url,a.observed_source_base_url,a.source_type_locked,(a.source_credential_ciphertext IS NOT NULL),
 	       a.source_credential_state,a.source_credential_checked_at,
 	       a.source_user_id,a.source_group,a.recharge_ratio,a.source_rate_multiplier,a.source_rate_endpoint,
 	       a.priority_enabled,a.guard_enabled,a.guard_operator,a.guard_priority,a.guard_holding,
-	       a.health_state,a.consecutive_failures,a.managed_hold,a.last_probe_at,a.last_probe_latency_ms,a.last_success_at,a.last_failure_at,
+	       a.health_state,a.consecutive_failures,a.consecutive_recovery_successes,a.managed_hold,a.last_probe_at,a.last_probe_latency_ms,a.last_success_at,a.last_failure_at,
 	       a.last_failure_reason,a.last_failure_http_status,a.last_rate_sync_at,a.last_error,
 	       COALESCE(uptime.successes,0),COALESCE(uptime.total,0),uptime.window_started_at,uptime.window_ended_at,
 	       COALESCE(uptime.timeline,''),
@@ -59,11 +61,11 @@ func scanAccount(row rowScanner) (Account, error) {
 	err := row.Scan(
 		&account.ID, &account.SiteID, &account.SiteName, &account.RemoteID, &account.Name, &account.Platform, &account.AccountType, &account.RemoteStatus,
 		&account.Schedulable, &account.Priority, &account.RateMultiplier, &account.HealthEnabled, &account.ProbeIntervalSeconds, &account.ProbeTimeoutSeconds,
-		&account.FailureThreshold, &account.ProbeModel, &account.RateSyncEnabled, &account.RateSyncIntervalSeconds, &account.SourceType,
+		&account.FailureThreshold, &account.RecoverySuccessThreshold, &account.ProbeModel, &account.RateSyncEnabled, &account.RateSyncIntervalSeconds, &account.SourceType,
 		&account.SourceBaseURL, &account.ObservedSourceBaseURL, &account.SourceTypeLocked, &account.SourceCredentialSet,
 		&account.SourceCredentialState, &account.SourceCredentialCheckedAt, &account.SourceUserID, &account.SourceGroup, &account.RechargeRatio,
 		&account.SourceRateMultiplier, &account.SourceRateEndpoint, &account.PriorityEnabled, &account.GuardEnabled, &account.GuardOperator,
-		&account.GuardPriority, &account.GuardHolding, &account.HealthState, &account.ConsecutiveFailures, &account.ManagedHold,
+		&account.GuardPriority, &account.GuardHolding, &account.HealthState, &account.ConsecutiveFailures, &account.ConsecutiveRecoverySuccesses, &account.ManagedHold,
 		&account.LastProbeAt, &account.LastProbeLatencyMS, &account.LastSuccessAt, &account.LastFailureAt, &account.LastFailureReason,
 		&account.LastFailureHTTPStatus, &account.LastRateSyncAt, &account.LastError,
 		&account.UptimeSuccesses, &account.UptimeTotal, &account.UptimeWindowStartedAt, &account.UptimeWindowEndedAt,
@@ -198,25 +200,72 @@ func (a *App) getAccount(ctx context.Context, accountID, ownerID string) (Accoun
 }
 
 type accountSettingsInput struct {
-	HealthEnabled           bool    `json:"health_enabled"`
-	ProbeIntervalSeconds    int     `json:"probe_interval_seconds"`
-	ProbeTimeoutSeconds     int     `json:"probe_timeout_seconds"`
-	FailureThreshold        int     `json:"failure_threshold"`
-	ProbeModel              string  `json:"probe_model"`
-	RateSyncEnabled         bool    `json:"rate_sync_enabled"`
-	RateSyncIntervalSeconds int     `json:"rate_sync_interval_seconds"`
-	SourceType              string  `json:"source_type"`
-	SourceTypeLocked        bool    `json:"source_type_locked"`
-	SourceBaseURL           string  `json:"source_base_url"`
-	SourceCredential        string  `json:"source_credential"`
-	ClearSourceCredential   bool    `json:"clear_source_credential"`
-	SourceUserID            string  `json:"source_user_id"`
-	SourceGroup             string  `json:"source_group"`
-	RechargeRatio           float64 `json:"recharge_ratio"`
-	PriorityEnabled         bool    `json:"priority_enabled"`
-	GuardEnabled            bool    `json:"guard_enabled"`
-	GuardOperator           string  `json:"guard_operator"`
-	GuardPriority           int     `json:"guard_priority"`
+	HealthEnabled            bool    `json:"health_enabled"`
+	ProbeIntervalSeconds     int     `json:"probe_interval_seconds"`
+	ProbeTimeoutSeconds      int     `json:"probe_timeout_seconds"`
+	FailureThreshold         int     `json:"failure_threshold"`
+	RecoverySuccessThreshold *int    `json:"recovery_success_threshold"`
+	ProbeModel               string  `json:"probe_model"`
+	RateSyncEnabled          bool    `json:"rate_sync_enabled"`
+	RateSyncIntervalSeconds  int     `json:"rate_sync_interval_seconds"`
+	SourceType               string  `json:"source_type"`
+	SourceTypeLocked         bool    `json:"source_type_locked"`
+	SourceBaseURL            string  `json:"source_base_url"`
+	SourceCredential         string  `json:"source_credential"`
+	ClearSourceCredential    bool    `json:"clear_source_credential"`
+	SourceUserID             string  `json:"source_user_id"`
+	SourceGroup              string  `json:"source_group"`
+	RechargeRatio            float64 `json:"recharge_ratio"`
+	PriorityEnabled          bool    `json:"priority_enabled"`
+	GuardEnabled             bool    `json:"guard_enabled"`
+	GuardOperator            string  `json:"guard_operator"`
+	GuardPriority            int     `json:"guard_priority"`
+}
+
+type bulkAccountHealthSettings struct {
+	Enabled                  bool   `json:"enabled"`
+	ProbeIntervalSeconds     int    `json:"probe_interval_seconds"`
+	ProbeTimeoutSeconds      int    `json:"probe_timeout_seconds"`
+	FailureThreshold         int    `json:"failure_threshold"`
+	RecoverySuccessThreshold int    `json:"recovery_success_threshold"`
+	ProbeModel               string `json:"probe_model"`
+}
+
+type bulkAccountRateSyncSettings struct {
+	Enabled         bool `json:"enabled"`
+	IntervalSeconds int  `json:"interval_seconds"`
+}
+
+type bulkAccountPrioritySettings struct {
+	Enabled bool `json:"enabled"`
+}
+
+type bulkAccountGuardSettings struct {
+	Enabled  bool   `json:"enabled"`
+	Operator string `json:"operator"`
+	Priority int    `json:"priority"`
+}
+
+type bulkAccountSettingsInput struct {
+	AccountIDs []string                     `json:"account_ids"`
+	Health     *bulkAccountHealthSettings   `json:"health,omitempty"`
+	RateSync   *bulkAccountRateSyncSettings `json:"rate_sync,omitempty"`
+	Priority   *bulkAccountPrioritySettings `json:"priority,omitempty"`
+	Guard      *bulkAccountGuardSettings    `json:"guard,omitempty"`
+}
+
+type bulkAccountSettingsResult struct {
+	UpdatedCount int       `json:"updated_count"`
+	Accounts     []Account `json:"accounts"`
+}
+
+type bulkAccountSettingsWork struct {
+	ID                  string
+	SiteID              string
+	SourceType          string
+	SourceBaseURL       *string
+	SourceCredentialSet bool
+	SourceGroup         *string
 }
 
 func validateAccountSettings(input *accountSettingsInput) error {
@@ -227,14 +276,11 @@ func validateAccountSettings(input *accountSettingsInput) error {
 	input.SourceUserID = strings.TrimSpace(input.SourceUserID)
 	input.SourceGroup = strings.TrimSpace(input.SourceGroup)
 	input.GuardOperator = strings.ToLower(strings.TrimSpace(input.GuardOperator))
-	if input.ProbeIntervalSeconds < 10 || input.ProbeIntervalSeconds > 86400 || input.ProbeTimeoutSeconds < 3 || input.ProbeTimeoutSeconds > 600 || input.FailureThreshold < 1 || input.FailureThreshold > 100 {
-		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_PROBE_SETTINGS", Message: "探测间隔、超时或失败阈值超出范围"}
+	if err := validateAccountHealthSettings(input.ProbeIntervalSeconds, input.ProbeTimeoutSeconds, input.FailureThreshold, optionalRecoverySuccessThreshold(input.RecoverySuccessThreshold), input.ProbeModel); err != nil {
+		return err
 	}
-	if len(input.ProbeModel) > 200 {
-		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_MODEL", Message: "探测模型名称过长"}
-	}
-	if input.RateSyncIntervalSeconds < 30 || input.RateSyncIntervalSeconds > 604800 {
-		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_RATE_INTERVAL", Message: "倍率同步间隔必须为 30 秒到 7 天"}
+	if err := validateAccountRateSyncInterval(input.RateSyncIntervalSeconds); err != nil {
+		return err
 	}
 	if input.SourceType != "sub2api" && input.SourceType != "newapi" {
 		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_SOURCE_TYPE", Message: "倍率源类型必须为 Sub2API 或 NewAPI"}
@@ -249,11 +295,109 @@ func validateAccountSettings(input *accountSettingsInput) error {
 	if !isFinite(input.RechargeRatio) || input.RechargeRatio <= 0 || input.RechargeRatio > 1_000_000 {
 		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_RECHARGE_RATIO", Message: "充值倍率必须大于 0"}
 	}
-	if input.GuardOperator != "gt" && input.GuardOperator != "gte" {
+	return validateAccountGuardSettings(input.GuardOperator, input.GuardPriority)
+}
+
+func optionalRecoverySuccessThreshold(value *int) int {
+	if value == nil {
+		return 1
+	}
+	return *value
+}
+
+func validateAccountHealthSettings(probeIntervalSeconds, probeTimeoutSeconds, failureThreshold, recoverySuccessThreshold int, probeModel string) error {
+	if probeIntervalSeconds < 10 || probeIntervalSeconds > 86400 || probeTimeoutSeconds < 3 || probeTimeoutSeconds > 600 || failureThreshold < 1 || failureThreshold > 100 || recoverySuccessThreshold < 1 || recoverySuccessThreshold > 100 {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_PROBE_SETTINGS", Message: "探测间隔、超时、失败阈值或恢复成功阈值超出范围"}
+	}
+	if len(probeModel) > 200 {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_MODEL", Message: "探测模型名称过长"}
+	}
+	return nil
+}
+
+func validateAccountRateSyncInterval(intervalSeconds int) error {
+	if intervalSeconds < 30 || intervalSeconds > 604800 {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_RATE_INTERVAL", Message: "倍率同步间隔必须为 30 秒到 7 天"}
+	}
+	return nil
+}
+
+func validateAccountGuardSettings(operator string, priority int) error {
+	if operator != "gt" && operator != "gte" {
 		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_GUARD_OPERATOR", Message: "分组保护比较方式无效"}
 	}
-	if input.GuardPriority < 0 || input.GuardPriority > 1_000_000 {
+	if priority < 0 || priority > 1_000_000 {
 		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_GUARD_PRIORITY", Message: "分组保护目标优先级超出范围"}
+	}
+	return nil
+}
+
+func normalizeBulkAccountIDs(raw []string) ([]string, *apiError) {
+	if len(raw) == 0 {
+		return nil, &apiError{Status: http.StatusBadRequest, Code: "ACCOUNT_IDS_REQUIRED", Message: "请至少选择一个账号"}
+	}
+	if len(raw) > maxBulkAccountIDs {
+		return nil, &apiError{Status: http.StatusBadRequest, Code: "TOO_MANY_ACCOUNTS", Message: "单次最多批量编辑 2000 个账号"}
+	}
+	result := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, value := range raw {
+		parsed, err := uuid.Parse(strings.TrimSpace(value))
+		if err != nil {
+			return nil, &apiError{Status: http.StatusBadRequest, Code: "INVALID_ACCOUNT_ID", Message: "账号 ID 无效"}
+		}
+		accountID := parsed.String()
+		if _, duplicate := seen[accountID]; duplicate {
+			continue
+		}
+		seen[accountID] = struct{}{}
+		result = append(result, accountID)
+	}
+	return result, nil
+}
+
+func validateBulkAccountSettings(input *bulkAccountSettingsInput) error {
+	if input.Health == nil && input.RateSync == nil && input.Priority == nil && input.Guard == nil {
+		return &apiError{Status: http.StatusBadRequest, Code: "SETTINGS_REQUIRED", Message: "请至少勾选一类要批量修改的设置"}
+	}
+	if input.Health != nil {
+		input.Health.ProbeModel = strings.TrimSpace(input.Health.ProbeModel)
+		if err := validateAccountHealthSettings(
+			input.Health.ProbeIntervalSeconds,
+			input.Health.ProbeTimeoutSeconds,
+			input.Health.FailureThreshold,
+			input.Health.RecoverySuccessThreshold,
+			input.Health.ProbeModel,
+		); err != nil {
+			return err
+		}
+	}
+	if input.RateSync != nil {
+		if err := validateAccountRateSyncInterval(input.RateSync.IntervalSeconds); err != nil {
+			return err
+		}
+	}
+	if input.Guard != nil {
+		input.Guard.Operator = strings.ToLower(strings.TrimSpace(input.Guard.Operator))
+		if err := validateAccountGuardSettings(input.Guard.Operator, input.Guard.Priority); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateBulkAccountRateSync(work bulkAccountSettingsWork, enabled bool) error {
+	if !enabled || work.SourceType != "newapi" {
+		return nil
+	}
+	if work.SourceBaseURL == nil || strings.TrimSpace(*work.SourceBaseURL) == "" {
+		return &apiError{Status: http.StatusBadRequest, Code: "NEWAPI_URL_REQUIRED", Message: "开启 NewAPI 倍率同步前必须填写源站地址"}
+	}
+	if work.SourceGroup == nil || strings.TrimSpace(*work.SourceGroup) == "" {
+		return &apiError{Status: http.StatusBadRequest, Code: "NEWAPI_GROUP_REQUIRED", Message: "开启 NewAPI 倍率同步前必须绑定账号实际使用的分组"}
+	}
+	if !work.SourceCredentialSet {
+		return &apiError{Status: http.StatusBadRequest, Code: "NEWAPI_CREDENTIAL_REQUIRED", Message: "开启 NewAPI 倍率同步前必须填写源站凭据"}
 	}
 	return nil
 }
@@ -293,33 +437,44 @@ func (a *App) updateAccountSettings(w http.ResponseWriter, r *http.Request) erro
 			return err
 		}
 	}
-	command, err := a.db.Exec(r.Context(), `
+	requestCtx, cancel := context.WithTimeout(r.Context(), accountSchedulingOperationTimeout)
+	defer cancel()
+	var rowsAffected int64
+	err = a.withAccountSchedulingLock(requestCtx, accountID, func(connection *pgxpool.Conn) error {
+		command, updateErr := connection.Exec(requestCtx, `
 		UPDATE upstream_accounts a SET
-		 health_enabled=$3,probe_interval_seconds=$4,probe_timeout_seconds=$5,failure_threshold=$6,probe_model=NULLIF($7,''),
-		 rate_sync_enabled=$8,rate_sync_interval_seconds=$9,source_type=$10,
-		 source_type_locked=source_type_locked OR $11 OR ($10='newapi' AND ($12<>'' OR $13<>'' OR $15<>'' OR $16<>'')),
+		 health_enabled=$3,probe_interval_seconds=$4,probe_timeout_seconds=$5,failure_threshold=$6,
+		 recovery_success_threshold=COALESCE($7,recovery_success_threshold),
+		 scheduling_generation=scheduling_generation+CASE WHEN $7 IS NOT NULL AND recovery_success_threshold IS DISTINCT FROM $7 THEN 1 ELSE 0 END,
+		 consecutive_recovery_successes=CASE WHEN $7 IS NOT NULL AND recovery_success_threshold IS DISTINCT FROM $7 THEN 0 ELSE consecutive_recovery_successes END,
+		 probe_model=NULLIF($8,''),
+		 rate_sync_enabled=$9,rate_sync_interval_seconds=$10,source_type=$11,
+		 source_type_locked=source_type_locked OR $12 OR ($11='newapi' AND ($13<>'' OR $14<>'' OR $16<>'' OR $17<>'')),
 		 source_credential_state=CASE
-		   WHEN $10='sub2api' OR $14 OR source_type IS DISTINCT FROM $10 OR source_base_url IS DISTINCT FROM NULLIF($12,'') OR $13<>'' OR source_user_id IS DISTINCT FROM NULLIF($15,'') THEN 'unknown'
+		   WHEN $11='sub2api' OR $15 OR source_type IS DISTINCT FROM $11 OR source_base_url IS DISTINCT FROM NULLIF($13,'') OR $14<>'' OR source_user_id IS DISTINCT FROM NULLIF($16,'') THEN 'unknown'
 		   ELSE source_credential_state
 		 END,
 		 source_credential_checked_at=CASE
-		   WHEN $10='sub2api' OR $14 OR source_type IS DISTINCT FROM $10 OR source_base_url IS DISTINCT FROM NULLIF($12,'') OR $13<>'' OR source_user_id IS DISTINCT FROM NULLIF($15,'') THEN NULL
+		   WHEN $11='sub2api' OR $15 OR source_type IS DISTINCT FROM $11 OR source_base_url IS DISTINCT FROM NULLIF($13,'') OR $14<>'' OR source_user_id IS DISTINCT FROM NULLIF($16,'') THEN NULL
 		   ELSE source_credential_checked_at
 		 END,
-		 source_base_url=CASE WHEN $10='sub2api' THEN NULL ELSE NULLIF($12,'') END,
-		 source_credential_ciphertext=CASE WHEN $10='sub2api' OR $14 THEN NULL WHEN $13<>'' THEN $13 ELSE source_credential_ciphertext END,
-		 source_user_id=CASE WHEN $10='sub2api' THEN NULL ELSE NULLIF($15,'') END,
-		 source_group=CASE WHEN $10='sub2api' THEN NULL ELSE NULLIF($16,'') END,recharge_ratio=$17,
-		 priority_enabled=$18,guard_enabled=$19,guard_operator=$20,guard_priority=$21,
+		 source_base_url=CASE WHEN $11='sub2api' THEN NULL ELSE NULLIF($13,'') END,
+		 source_credential_ciphertext=CASE WHEN $11='sub2api' OR $15 THEN NULL WHEN $14<>'' THEN $14 ELSE source_credential_ciphertext END,
+		 source_user_id=CASE WHEN $11='sub2api' THEN NULL ELSE NULLIF($16,'') END,
+		 source_group=CASE WHEN $11='sub2api' THEN NULL ELSE NULLIF($17,'') END,recharge_ratio=$18,
+		 priority_enabled=$19,guard_enabled=$20,guard_operator=$21,guard_priority=$22,
 		 next_probe_at=LEAST(next_probe_at,now()),next_rate_sync_at=LEAST(next_rate_sync_at,now()),updated_at=now()
 		FROM sites s WHERE a.id=$1 AND a.site_id=s.id AND s.owner_id=$2 AND a.deleted_at IS NULL`,
-		accountID, identity.ID, input.HealthEnabled, input.ProbeIntervalSeconds, input.ProbeTimeoutSeconds, input.FailureThreshold, input.ProbeModel,
-		input.RateSyncEnabled, input.RateSyncIntervalSeconds, input.SourceType, input.SourceTypeLocked, input.SourceBaseURL, credentialCiphertext, input.ClearSourceCredential,
-		input.SourceUserID, input.SourceGroup, input.RechargeRatio, input.PriorityEnabled, input.GuardEnabled, input.GuardOperator, input.GuardPriority)
+			accountID, identity.ID, input.HealthEnabled, input.ProbeIntervalSeconds, input.ProbeTimeoutSeconds, input.FailureThreshold, input.RecoverySuccessThreshold, input.ProbeModel,
+			input.RateSyncEnabled, input.RateSyncIntervalSeconds, input.SourceType, input.SourceTypeLocked, input.SourceBaseURL, credentialCiphertext, input.ClearSourceCredential,
+			input.SourceUserID, input.SourceGroup, input.RechargeRatio, input.PriorityEnabled, input.GuardEnabled, input.GuardOperator, input.GuardPriority)
+		rowsAffected = command.RowsAffected()
+		return updateErr
+	})
 	if err != nil {
 		return err
 	}
-	if command.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return pgx.ErrNoRows
 	}
 	account, err := a.getAccount(r.Context(), accountID, identity.ID)
@@ -335,24 +490,220 @@ func (a *App) updateAccountSettings(w http.ResponseWriter, r *http.Request) erro
 	return nil
 }
 
+func (a *App) bulkUpdateAccountSettings(w http.ResponseWriter, r *http.Request) error {
+	identity := identityFrom(r)
+	var input bulkAccountSettingsInput
+	if err := decodeJSON(r, &input); err != nil {
+		return err
+	}
+	accountIDs, apiErr := normalizeBulkAccountIDs(input.AccountIDs)
+	if apiErr != nil {
+		return apiErr
+	}
+	if err := validateBulkAccountSettings(&input); err != nil {
+		return err
+	}
+
+	ctx := r.Context()
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if input.Health != nil {
+		lockAccountIDs := append([]string(nil), accountIDs...)
+		sort.Strings(lockAccountIDs)
+		for _, accountID := range lockAccountIDs {
+			first, second, err := accountSchedulingLockKeys(accountID)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1,$2)`, first, second); err != nil {
+				return err
+			}
+		}
+	}
+
+	accountIDList := strings.Join(accountIDs, ",")
+	rows, err := tx.Query(ctx, `
+		SELECT a.id::text,a.site_id::text,a.source_type,a.source_base_url,
+		       (a.source_credential_ciphertext IS NOT NULL),a.source_group
+		FROM upstream_accounts a
+		JOIN sites s ON s.id=a.site_id
+		WHERE s.owner_id=$1 AND a.deleted_at IS NULL
+		  AND a.id=ANY(string_to_array($2, ',')::uuid[])
+		ORDER BY a.id
+		FOR UPDATE OF a`, identity.ID, accountIDList)
+	if err != nil {
+		return err
+	}
+	works := make(map[string]bulkAccountSettingsWork, len(accountIDs))
+	for rows.Next() {
+		var work bulkAccountSettingsWork
+		if err := rows.Scan(&work.ID, &work.SiteID, &work.SourceType, &work.SourceBaseURL, &work.SourceCredentialSet, &work.SourceGroup); err != nil {
+			rows.Close()
+			return err
+		}
+		works[work.ID] = work
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(works) != len(accountIDs) {
+		return pgx.ErrNoRows
+	}
+	if input.RateSync != nil {
+		for _, accountID := range accountIDs {
+			if err := validateBulkAccountRateSync(works[accountID], input.RateSync.Enabled); err != nil {
+				return err
+			}
+		}
+	}
+
+	var health bulkAccountHealthSettings
+	if input.Health != nil {
+		health = *input.Health
+	}
+	var rateSync bulkAccountRateSyncSettings
+	if input.RateSync != nil {
+		rateSync = *input.RateSync
+	}
+	var priority bulkAccountPrioritySettings
+	if input.Priority != nil {
+		priority = *input.Priority
+	}
+	var guard bulkAccountGuardSettings
+	if input.Guard != nil {
+		guard = *input.Guard
+	}
+	command, err := tx.Exec(ctx, `
+		UPDATE upstream_accounts a SET
+		 health_enabled=CASE WHEN $3 THEN $4 ELSE a.health_enabled END,
+		 probe_interval_seconds=CASE WHEN $3 THEN $5 ELSE a.probe_interval_seconds END,
+		 probe_timeout_seconds=CASE WHEN $3 THEN $6 ELSE a.probe_timeout_seconds END,
+		 failure_threshold=CASE WHEN $3 THEN $7 ELSE a.failure_threshold END,
+		 recovery_success_threshold=CASE WHEN $3 THEN $8 ELSE a.recovery_success_threshold END,
+		 scheduling_generation=scheduling_generation+CASE WHEN $3 AND a.recovery_success_threshold IS DISTINCT FROM $8 THEN 1 ELSE 0 END,
+		 consecutive_recovery_successes=CASE WHEN $3 AND a.recovery_success_threshold IS DISTINCT FROM $8 THEN 0 ELSE a.consecutive_recovery_successes END,
+		 probe_model=CASE WHEN $3 THEN NULLIF($9,'') ELSE a.probe_model END,
+		 rate_sync_enabled=CASE WHEN $10 THEN $11 ELSE a.rate_sync_enabled END,
+		 rate_sync_interval_seconds=CASE WHEN $10 THEN $12 ELSE a.rate_sync_interval_seconds END,
+		 priority_enabled=CASE WHEN $13 THEN $14 ELSE a.priority_enabled END,
+		 guard_enabled=CASE WHEN $15 THEN $16 ELSE a.guard_enabled END,
+		 guard_operator=CASE WHEN $15 THEN $17 ELSE a.guard_operator END,
+		 guard_priority=CASE WHEN $15 THEN $18 ELSE a.guard_priority END,
+		 next_probe_at=CASE WHEN $3 THEN LEAST(a.next_probe_at,now()) ELSE a.next_probe_at END,
+		 next_rate_sync_at=CASE WHEN $10 THEN LEAST(a.next_rate_sync_at,now()) ELSE a.next_rate_sync_at END,
+		 updated_at=now()
+		FROM sites s
+		WHERE a.site_id=s.id AND s.owner_id=$2 AND a.deleted_at IS NULL
+		  AND a.id=ANY(string_to_array($1, ',')::uuid[])`,
+		accountIDList, identity.ID,
+		input.Health != nil, health.Enabled, health.ProbeIntervalSeconds, health.ProbeTimeoutSeconds, health.FailureThreshold, health.RecoverySuccessThreshold, health.ProbeModel,
+		input.RateSync != nil, rateSync.Enabled, rateSync.IntervalSeconds,
+		input.Priority != nil, priority.Enabled,
+		input.Guard != nil, guard.Enabled, guard.Operator, guard.Priority,
+	)
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != int64(len(accountIDs)) {
+		return fmt.Errorf("bulk account settings updated %d of %d locked accounts", command.RowsAffected(), len(accountIDs))
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE sites s SET next_reconcile_at=LEAST(s.next_reconcile_at,now())
+		WHERE s.owner_id=$1 AND EXISTS (
+			SELECT 1 FROM upstream_accounts a
+			WHERE a.site_id=s.id AND a.id=ANY(string_to_array($2, ',')::uuid[])
+		)`, identity.ID, accountIDList); err != nil {
+		return err
+	}
+
+	rows, err = tx.Query(ctx, accountSelect+`
+		WHERE s.owner_id=$1 AND a.deleted_at IS NULL
+		  AND a.id=ANY(string_to_array($2, ',')::uuid[])`, identity.ID, accountIDList)
+	if err != nil {
+		return err
+	}
+	updatedByID := make(map[string]Account, len(accountIDs))
+	for rows.Next() {
+		account, err := scanAccount(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		updatedByID[account.ID] = account
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	updated := make([]Account, 0, len(accountIDs))
+	for _, accountID := range accountIDs {
+		account, ok := updatedByID[accountID]
+		if !ok {
+			return fmt.Errorf("bulk account settings response is missing locked account %s", accountID)
+		}
+		updated = append(updated, account)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	a.requestBalanceRefresh()
+	accountIDsBySite := make(map[string][]string)
+	siteOrder := make([]string, 0)
+	for _, account := range updated {
+		if _, exists := accountIDsBySite[account.SiteID]; !exists {
+			siteOrder = append(siteOrder, account.SiteID)
+		}
+		accountIDsBySite[account.SiteID] = append(accountIDsBySite[account.SiteID], account.ID)
+	}
+	for _, siteID := range siteOrder {
+		siteAccountIDs := accountIDsBySite[siteID]
+		auditDetail := map[string]any{
+			"account_count": len(siteAccountIDs),
+			"account_ids":   siteAccountIDs,
+		}
+		if input.Health != nil {
+			auditDetail["health"] = health
+		}
+		if input.RateSync != nil {
+			auditDetail["rate_sync"] = rateSync
+		}
+		if input.Priority != nil {
+			auditDetail["priority"] = priority
+		}
+		if input.Guard != nil {
+			auditDetail["guard"] = guard
+		}
+		_ = a.audit(ctx, identity.ID, identity.ID, siteID, "", "account.settings.bulk_update", "success", auditDetail)
+	}
+	writeData(w, http.StatusOK, bulkAccountSettingsResult{UpdatedCount: len(updated), Accounts: updated})
+	return nil
+}
+
 func (a *App) loadAccountWork(ctx context.Context, accountID, ownerFilter string) (AccountWork, error) {
 	var work AccountWork
 	var sourceCredential *string
 	err := a.db.QueryRow(ctx, `
 		SELECT a.id,a.site_id,s.owner_id,s.name,s.base_url,s.api_key_ciphertext,a.remote_id,a.name,a.platform,a.account_type,a.remote_status,
-		 a.schedulable,a.priority,a.rate_multiplier,a.health_enabled,a.probe_interval_seconds,a.probe_timeout_seconds,a.failure_threshold,a.probe_model,
+		 a.schedulable,a.priority,a.rate_multiplier,a.health_enabled,a.probe_interval_seconds,a.probe_timeout_seconds,a.failure_threshold,a.recovery_success_threshold,a.probe_model,
 		 a.rate_sync_enabled,a.rate_sync_interval_seconds,a.source_type,a.source_base_url,a.source_credential_ciphertext,a.source_user_id,a.source_group,
 		 a.recharge_ratio,a.source_rate_multiplier,a.priority_enabled,a.guard_enabled,a.guard_operator,a.guard_priority,a.guard_holding,
-		 a.health_state,a.consecutive_failures,a.managed_hold
+		 a.health_state,a.consecutive_failures,a.consecutive_recovery_successes,a.managed_hold
 		FROM upstream_accounts a JOIN sites s ON s.id=a.site_id
 		WHERE a.id=$1 AND s.owner_id=COALESCE(NULLIF($2,'')::uuid,s.owner_id) AND a.deleted_at IS NULL`, accountID, ownerFilter).Scan(
 		&work.ID, &work.SiteID, &work.OwnerID, &work.SiteName, &work.SiteBaseURL, &work.SiteAPIKeyCiphertext,
 		&work.RemoteID, &work.Name, &work.Platform, &work.AccountType, &work.RemoteStatus, &work.Schedulable, &work.Priority,
-		&work.RateMultiplier, &work.HealthEnabled, &work.ProbeIntervalSeconds, &work.ProbeTimeoutSeconds, &work.FailureThreshold,
+		&work.RateMultiplier, &work.HealthEnabled, &work.ProbeIntervalSeconds, &work.ProbeTimeoutSeconds, &work.FailureThreshold, &work.RecoverySuccessThreshold,
 		&work.ProbeModel, &work.RateSyncEnabled, &work.RateSyncIntervalSeconds, &work.SourceType, &work.SourceBaseURL,
 		&sourceCredential, &work.SourceUserID, &work.SourceGroup, &work.RechargeRatio, &work.SourceRateMultiplier,
 		&work.PriorityEnabled, &work.GuardEnabled, &work.GuardOperator, &work.GuardPriority, &work.GuardHolding,
-		&work.HealthState, &work.ConsecutiveFailures, &work.ManagedHold,
+		&work.HealthState, &work.ConsecutiveFailures, &work.ConsecutiveRecoverySuccesses, &work.ManagedHold,
 	)
 	if sourceCredential != nil {
 		work.SourceCredentialCiphertext = *sourceCredential
@@ -381,16 +732,22 @@ type probeControlToken struct {
 }
 
 type probeControlState struct {
-	Schedulable          bool
-	ManagedHold          bool
-	ConsecutiveFailures  int
-	FailureThreshold     int
-	AppliedSequence      int64
-	SchedulingGeneration int64
+	Schedulable                  bool
+	ManagedHold                  bool
+	ConsecutiveFailures          int
+	ConsecutiveRecoverySuccesses int
+	FailureThreshold             int
+	RecoverySuccessThreshold     int
+	AppliedSequence              int64
+	SchedulingGeneration         int64
 }
 
 func (state probeControlState) accepts(token probeControlToken) bool {
 	return state.SchedulingGeneration == token.SchedulingGeneration && token.Sequence > state.AppliedSequence
+}
+
+func (state probeControlState) recoveryThresholdReached() bool {
+	return state.ManagedHold && state.RecoverySuccessThreshold >= 1 && state.ConsecutiveRecoverySuccesses+1 >= state.RecoverySuccessThreshold
 }
 
 func (a *App) beginProbe(ctx context.Context, accountID string) (probeControlToken, error) {
@@ -476,9 +833,9 @@ func (a *App) runProbe(ctx context.Context, work AccountWork, kind, actorID stri
 		ctx := persistenceCtx
 		var state probeControlState
 		if loadErr := connection.QueryRow(ctx, `
-			SELECT schedulable,managed_hold,consecutive_failures,failure_threshold,applied_probe_sequence,scheduling_generation
+			SELECT schedulable,managed_hold,consecutive_failures,consecutive_recovery_successes,failure_threshold,recovery_success_threshold,applied_probe_sequence,scheduling_generation
 			FROM upstream_accounts WHERE id=$1 AND deleted_at IS NULL`, work.ID).Scan(
-			&state.Schedulable, &state.ManagedHold, &state.ConsecutiveFailures, &state.FailureThreshold,
+			&state.Schedulable, &state.ManagedHold, &state.ConsecutiveFailures, &state.ConsecutiveRecoverySuccesses, &state.FailureThreshold, &state.RecoverySuccessThreshold,
 			&state.AppliedSequence, &state.SchedulingGeneration,
 		); loadErr != nil {
 			return loadErr
@@ -496,7 +853,7 @@ func (a *App) runProbe(ctx context.Context, work AccountWork, kind, actorID stri
 			if !state.ManagedHold {
 				command, updateErr := connection.Exec(ctx, `
 					UPDATE upstream_accounts SET
-					 health_state='healthy',consecutive_failures=0,last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,
+					 health_state='healthy',consecutive_failures=0,consecutive_recovery_successes=0,last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,
 					 last_failure_reason=NULL,last_failure_http_status=NULL,last_error=NULL,
 					 next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',applied_probe_sequence=$4,updated_at=now()
 					WHERE id=$1 AND deleted_at IS NULL AND applied_probe_sequence<$4 AND scheduling_generation=$5`,
@@ -510,10 +867,11 @@ func (a *App) runProbe(ctx context.Context, work AccountWork, kind, actorID stri
 				return nil
 			}
 
+			recoveryThresholdReached := state.recoveryThresholdReached()
 			command, updateErr := connection.Exec(ctx, `
 				UPDATE upstream_accounts SET
-				 consecutive_failures=0,last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,
-				 last_failure_reason=NULL,last_failure_http_status=NULL,
+				 consecutive_failures=0,consecutive_recovery_successes=LEAST(consecutive_recovery_successes+1,recovery_success_threshold),last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,
+				 last_failure_reason=NULL,last_failure_http_status=NULL,last_error=NULL,
 				 next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',applied_probe_sequence=$4,updated_at=now()
 				WHERE id=$1 AND managed_hold AND deleted_at IS NULL AND applied_probe_sequence<$4 AND scheduling_generation=$5`,
 				work.ID, now, latency, token.Sequence, token.SchedulingGeneration)
@@ -522,6 +880,9 @@ func (a *App) runProbe(ctx context.Context, work AccountWork, kind, actorID stri
 			}
 			if command.RowsAffected() == 0 {
 				return errors.New("managed hold disappeared while recording recovery probe")
+			}
+			if !recoveryThresholdReached {
+				return nil
 			}
 
 			remote, recoveryErr := client.GetAccount(ctx, work.RemoteID)
@@ -552,7 +913,7 @@ func (a *App) runProbe(ctx context.Context, work AccountWork, kind, actorID stri
 
 			command, updateErr = connection.Exec(ctx, `
 				UPDATE upstream_accounts SET
-				 health_state='healthy',consecutive_failures=0,managed_hold=false,schedulable=true,
+				 health_state='healthy',consecutive_failures=0,consecutive_recovery_successes=0,managed_hold=false,schedulable=true,
 				 last_probe_at=$2,last_probe_latency_ms=$3,last_success_at=$2,last_failure_reason=NULL,last_failure_http_status=NULL,last_error=NULL,
 				 next_probe_at=$2::timestamptz+probe_interval_seconds*interval '1 second',updated_at=now()
 				WHERE id=$1 AND managed_hold AND applied_probe_sequence=$4 AND scheduling_generation=$5`,
@@ -584,6 +945,7 @@ func (a *App) runProbe(ctx context.Context, work AccountWork, kind, actorID stri
 		command, updateErr := connection.Exec(ctx, `
 			UPDATE upstream_accounts SET
 			 consecutive_failures=consecutive_failures+1,
+			 consecutive_recovery_successes=0,
 			 managed_hold=$7,
 			 schedulable=$8,
 			 health_state=CASE WHEN $7 AND managed_hold AND health_state='paused' THEN 'paused' ELSE 'failing' END,

@@ -360,6 +360,7 @@ function New-AccountSettings {
         probe_interval_seconds    = 30
         probe_timeout_seconds     = 7
         failure_threshold         = 2
+        recovery_success_threshold = 1
         probe_model               = "test-model"
         rate_sync_enabled         = $false
         rate_sync_interval_seconds = 30
@@ -617,10 +618,66 @@ try {
 	Assert-Equal 30 ([int]$Account102.probe_interval_seconds) "default probe interval"
 	Assert-Equal 7 ([int]$Account102.probe_timeout_seconds) "default probe timeout"
 	Assert-Equal 2 ([int]$Account102.failure_threshold) "default failure threshold"
+	Assert-Equal 1 ([int]$Account102.recovery_success_threshold) "default recovery success threshold"
 	Assert-Equal "gpt-5.5" ([string]$Account102.probe_model) "OpenAI default probe model"
 	Assert-Equal 30 ([int]$Account102.rate_sync_interval_seconds) "default rate synchronization interval"
 	$ObservedStats = (Invoke-HTTPJSON -Session $ControlSession -Method GET -Url "$MockBaseUrl/control/stats").JSON
 	Assert-True ([int]$ObservedStats.export_requests -gt 0) "omitted list credentials must use the account export fallback"
+
+	Write-Step "checking selective bulk account settings"
+	$BulkPriority = Invoke-AppAPI -Session $AdminSession -Method PATCH -Path "/accounts/bulk-settings" -Body @{
+		account_ids = @([string]$Account101.id, [string]$Account102.id)
+		priority = @{ enabled = $true }
+	}
+	Assert-Equal 2 ([int]$BulkPriority.JSON.data.updated_count) "bulk settings updated account count"
+	$BulkAccounts = @($BulkPriority.JSON.data.accounts)
+	Assert-Count 2 $BulkAccounts "bulk settings response accounts"
+	foreach ($BulkAccount in $BulkAccounts) {
+		Assert-True ([bool]$BulkAccount.priority_enabled) "selected priority settings must be applied"
+		Assert-True (-not [bool]$BulkAccount.health_enabled) "omitted health settings must remain unchanged"
+		Assert-True (-not [bool]$BulkAccount.rate_sync_enabled) "omitted rate sync settings must remain unchanged"
+		Assert-True (-not [bool]$BulkAccount.guard_enabled) "omitted guard settings must remain unchanged"
+	}
+	$BulkAccount102 = Get-AccountByRemoteID $BulkAccounts 102
+	Assert-Equal "gpt-5.5" ([string]$BulkAccount102.probe_model) "omitted probe model must remain unchanged"
+	$BulkHealth = Invoke-AppAPI -Session $AdminSession -Method PATCH -Path "/accounts/bulk-settings" -Body @{
+		account_ids = @([string]$Account101.id, [string]$Account102.id)
+		health = @{
+			enabled = $false
+			probe_interval_seconds = 30
+			probe_timeout_seconds = 7
+			failure_threshold = 2
+			recovery_success_threshold = 3
+			probe_model = "test-model"
+		}
+	}
+	foreach ($BulkAccount in @($BulkHealth.JSON.data.accounts)) {
+		Assert-Equal 3 ([int]$BulkAccount.recovery_success_threshold) "bulk recovery success threshold"
+	}
+	$LegacySettings = New-AccountSettings @{ failure_threshold = 4 }
+	[void]$LegacySettings.Remove("recovery_success_threshold")
+	$LegacySettingsResponse = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $LegacySettings
+	Assert-Equal 3 ([int]$LegacySettingsResponse.JSON.data.recovery_success_threshold) "legacy settings request must preserve the stored recovery success threshold"
+	Assert-Equal 4 ([int]$LegacySettingsResponse.JSON.data.failure_threshold) "legacy settings request must still update other fields"
+	$BulkHealthReset = Invoke-AppAPI -Session $AdminSession -Method PATCH -Path "/accounts/bulk-settings" -Body @{
+		account_ids = @([string]$Account101.id, [string]$Account102.id)
+		health = @{
+			enabled = $false
+			probe_interval_seconds = 30
+			probe_timeout_seconds = 7
+			failure_threshold = 2
+			recovery_success_threshold = 1
+			probe_model = "test-model"
+		}
+	}
+	Assert-Equal 2 ([int]$BulkHealthReset.JSON.data.updated_count) "bulk health reset count"
+	$BulkPriorityReset = Invoke-AppAPI -Session $AdminSession -Method PATCH -Path "/accounts/bulk-settings" -Body @{
+		account_ids = @([string]$Account101.id, [string]$Account102.id)
+		priority = @{ enabled = $false }
+	}
+	foreach ($BulkAccount in @($BulkPriorityReset.JSON.data.accounts)) {
+		Assert-True (-not [bool]$BulkAccount.priority_enabled) "bulk settings must accept an explicit disabled value"
+	}
 
 	Write-Step "checking Sub2API account balance through the admin usage snapshot"
 	$BalanceResponse = Wait-AccountBalanceSnapshot -Session $AdminSession -AccountID ([string]$Account101.id)
@@ -724,7 +781,7 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     Assert-True (-not [bool]$ManualOn.JSON.data.managed_hold) "manual scheduling on must clear managed hold ownership"
 
     Write-Step "checking failure pause and success restore"
-    $HealthSettings = New-AccountSettings @{ health_enabled = $true; failure_threshold = 2 }
+	$HealthSettings = New-AccountSettings @{ health_enabled = $true; failure_threshold = 2; recovery_success_threshold = 2 }
     [void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $HealthSettings)
     [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{
         probe_success = $false
@@ -752,9 +809,23 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     Assert-True ([bool]$SecondFailure.JSON.data.account.managed_hold) "pause must be marked as a managed hold"
     Assert-Equal "paused" $SecondFailure.JSON.data.account.health_state "paused health state"
     [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true })
-    $Recovered = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
-    Assert-True ([bool]$Recovered.JSON.data.result.success) "recovery probe must succeed"
-    Assert-True ([bool]$Recovered.JSON.data.result.restored) "successful recovery must restore scheduling"
+	$RecoveryPending = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$RecoveryPending.JSON.data.result.success) "first recovery probe must succeed"
+	Assert-True (-not [bool]$RecoveryPending.JSON.data.result.restored) "first recovery success must wait for threshold"
+	Assert-True (-not [bool]$RecoveryPending.JSON.data.account.schedulable) "account must remain paused below recovery threshold"
+	Assert-Equal 1 ([int]$RecoveryPending.JSON.data.account.consecutive_recovery_successes) "recovery success progress"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $false })
+	$RecoveryInterrupted = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True (-not [bool]$RecoveryInterrupted.JSON.data.result.success) "failed recovery probe must interrupt the success sequence"
+	Assert-Equal 0 ([int]$RecoveryInterrupted.JSON.data.account.consecutive_recovery_successes) "failed recovery probe must reset success progress"
+	Assert-True ([bool]$RecoveryInterrupted.JSON.data.account.managed_hold) "failed recovery probe must retain managed hold"
+	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true })
+	$RecoveryRestarted = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True (-not [bool]$RecoveryRestarted.JSON.data.result.restored) "recovery must wait for a new consecutive sequence"
+	Assert-Equal 1 ([int]$RecoveryRestarted.JSON.data.account.consecutive_recovery_successes) "restarted recovery success progress"
+	$Recovered = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$Recovered.JSON.data.result.success) "threshold recovery probe must succeed"
+	Assert-True ([bool]$Recovered.JSON.data.result.restored) "recovery threshold must restore scheduling"
     Assert-True ([bool]$Recovered.JSON.data.account.schedulable) "recovered account must be schedulable"
     Assert-True (-not [bool]$Recovered.JSON.data.account.managed_hold) "managed hold must clear after recovery"
     Assert-Equal "healthy" $Recovered.JSON.data.account.health_state "recovered health state"
@@ -762,13 +833,13 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     $RecoveredHTTPStatus = $Recovered.JSON.data.account.PSObject.Properties["last_failure_http_status"]
     Assert-True ($null -eq $RecoveredReason -or $null -eq $RecoveredReason.Value) "successful probe must clear the failure classification"
     Assert-True ($null -eq $RecoveredHTTPStatus -or $null -eq $RecoveredHTTPStatus.Value) "successful probe must clear the failure HTTP status"
-	Assert-Equal 2 ([int]$Recovered.JSON.data.account.uptime_successes) "recovered account uptime successes"
-	Assert-Equal 4 ([int]$Recovered.JSON.data.account.uptime_total) "recovered account uptime total"
-	Assert-Near 50 ([double]$Recovered.JSON.data.account.uptime_percent) "recovered account uptime percent"
+	Assert-Equal 4 ([int]$Recovered.JSON.data.account.uptime_successes) "recovered account uptime successes"
+	Assert-Equal 7 ([int]$Recovered.JSON.data.account.uptime_total) "recovered account uptime total"
+	Assert-Near 57.1 ([double]$Recovered.JSON.data.account.uptime_percent) "recovered account uptime percent"
 	Assert-Equal 60 ([int]$Recovered.JSON.data.account.uptime_window_size) "recovered account uptime sample window"
 	Assert-True (-not [string]::IsNullOrWhiteSpace([string]$Recovered.JSON.data.account.uptime_window_started_at)) "uptime window start"
 	Assert-True (-not [string]::IsNullOrWhiteSpace([string]$Recovered.JSON.data.account.uptime_window_ended_at)) "uptime window end"
-	Assert-Equal "SFFS" ([string]$Recovered.JSON.data.account.uptime_timeline) "recovered account compact uptime timeline"
+	Assert-Equal "SSFSFFS" ([string]$Recovered.JSON.data.account.uptime_timeline) "recovered account compact uptime timeline"
 
 	Write-Step "checking stale scheduling mirrors and probe ordering"
 	$ImmediateHoldSettings = New-AccountSettings @{ health_enabled = $true; failure_threshold = 1 }
@@ -839,7 +910,9 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
 	Assert-Equal "paused" $ClaimRetry.JSON.data.account.health_state "retried pause health state"
 	[void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ probe_success = $true })
 	$ClaimRecovery = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
-	Assert-True ([bool]$ClaimRecovery.JSON.data.result.restored) "fault setup managed pause recovery"
+	Assert-True (-not [bool]$ClaimRecovery.JSON.data.result.restored) "first fault setup recovery success must wait for threshold"
+	$ClaimRecoveryComplete = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/accounts/$($Account101.id)/probe"
+	Assert-True ([bool]$ClaimRecoveryComplete.JSON.data.result.restored) "fault setup managed pause recovery"
 
 	$ImmediateHoldSettings = New-AccountSettings @{ health_enabled = $true; failure_threshold = 1 }
 	[void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $ImmediateHoldSettings)
@@ -1132,6 +1205,11 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     Assert-Equal "NOT_FOUND" $CrossSite.JSON.error.code "cross-tenant site operation must look absent"
     $CrossAccount = Invoke-AppAPI -Session $UserSession -Method POST -Path "/accounts/$($Account101.id)/probe" -ExpectedStatus @(404)
     Assert-Equal "NOT_FOUND" $CrossAccount.JSON.error.code "cross-tenant account operation must look absent"
+	$CrossBulkAccount = Invoke-AppAPI -Session $UserSession -Method PATCH -Path "/accounts/bulk-settings" -ExpectedStatus @(404) -Body @{
+		account_ids = @([string]$Account101.id)
+		priority = @{ enabled = $true }
+	}
+	Assert-Equal "NOT_FOUND" $CrossBulkAccount.JSON.error.code "cross-tenant bulk account operation must look absent"
 
     $TenantSitePayload = $SitePayload.Clone()
     $TenantSitePayload.name = "Tenant QA fixture"

@@ -63,6 +63,7 @@ export function settingsFromAccount(account: Account): AccountSettingsInput {
     probe_interval_seconds: account.probe_interval_seconds,
     probe_timeout_seconds: account.probe_timeout_seconds,
     failure_threshold: account.failure_threshold,
+    recovery_success_threshold: account.recovery_success_threshold,
     probe_model: account.probe_model ?? null,
     rate_sync_enabled: account.rate_sync_enabled,
     rate_sync_interval_seconds: account.rate_sync_interval_seconds,

@@ -234,15 +234,16 @@ export function Combobox({ value, onChange, options, label, placeholder, maxLeng
 
 interface FieldProps {
   label: string;
+  className?: string;
   hint?: string;
   error?: string;
   required?: boolean;
   children: ReactNode;
 }
 
-export function Field({ label, hint, error, required, children }: FieldProps) {
+export function Field({ label, className, hint, error, required, children }: FieldProps) {
   return (
-    <label className="field">
+    <label className={cx("field", className)}>
       <span className="field-label">
         {label}{required ? <span className="required">*</span> : null}
       </span>

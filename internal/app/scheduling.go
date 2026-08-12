@@ -70,7 +70,7 @@ func (a *App) updateAccountScheduling(w http.ResponseWriter, r *http.Request) er
 		}
 		command, updateErr := connection.Exec(requestCtx, `
 			UPDATE upstream_accounts a SET
-			 schedulable=$3,managed_hold=false,
+			 schedulable=$3,managed_hold=false,consecutive_recovery_successes=0,
 			 health_state=CASE WHEN health_state='paused' THEN CASE WHEN consecutive_failures>0 THEN 'failing' ELSE 'unknown' END ELSE health_state END,
 			 updated_at=now()
 			FROM sites s
@@ -157,15 +157,23 @@ func (c *pgxAccountSchedulingLockConnection) Discard(ctx context.Context) error 
 }
 
 func (a *App) withAccountSchedulingLock(ctx context.Context, accountID string, operation func(*pgxpool.Conn) error) error {
-	parsed, err := uuid.Parse(accountID)
+	first, second, err := accountSchedulingLockKeys(accountID)
 	if err != nil {
 		return err
 	}
-	first := int32(binary.BigEndian.Uint32(parsed[0:4]) ^ binary.BigEndian.Uint32(parsed[8:12]))
-	second := int32(binary.BigEndian.Uint32(parsed[4:8]) ^ binary.BigEndian.Uint32(parsed[12:16]))
 	return withAccountSchedulingLockPool(ctx, pgxAccountSchedulingLockPool{pool: a.db}, first, second, accountSchedulingLockRetryDelay, func(connection accountSchedulingLockConnection) error {
 		return operation(connection.PooledConnection())
 	})
+}
+
+func accountSchedulingLockKeys(accountID string) (int32, int32, error) {
+	parsed, err := uuid.Parse(accountID)
+	if err != nil {
+		return 0, 0, err
+	}
+	first := int32(binary.BigEndian.Uint32(parsed[0:4]) ^ binary.BigEndian.Uint32(parsed[8:12]))
+	second := int32(binary.BigEndian.Uint32(parsed[4:8]) ^ binary.BigEndian.Uint32(parsed[12:16]))
+	return first, second, nil
 }
 
 func withAccountSchedulingLockPool(
