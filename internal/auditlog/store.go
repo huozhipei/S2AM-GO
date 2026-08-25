@@ -2,6 +2,7 @@ package auditlog
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ const (
 	filePrefix       = "audit-"
 	fileSuffix       = ".jsonl"
 	maxRecordBytes   = 16 << 20
+	reverseReadChunk = 256 << 10
 )
 
 // Record is the durable representation of an audit event. OwnerID is kept in
@@ -45,6 +47,12 @@ type Page struct {
 	TotalPages  int      `json:"total_pages"`
 	HasPrevious bool     `json:"has_previous"`
 	HasNext     bool     `json:"has_next"`
+}
+
+type PurgeResult struct {
+	RemovedFiles   int `json:"removed_files"`
+	RewrittenFiles int `json:"rewritten_files"`
+	RemovedRecords int `json:"removed_records"`
 }
 
 type Store struct {
@@ -133,24 +141,43 @@ func (s *Store) List(ownerID string, page, pageSize int) (Page, error) {
 	}
 
 	s.mu.RLock()
-	records, err := s.readRecordsLocked(ownerID)
-	s.mu.RUnlock()
+	defer s.mu.RUnlock()
+	paths, err := s.listFilePaths()
 	if err != nil {
 		return Page{}, err
 	}
-	total := len(records)
-	totalPages := 0
-	if total > 0 {
-		totalPages = (total + pageSize - 1) / pageSize
-	}
-	start := (page - 1) * pageSize
-	items := make([]Record, 0)
-	if start < total {
-		end := start + pageSize
-		if end > total {
-			end = total
+	skip := (page - 1) * pageSize
+	need := skip + pageSize + 1
+	newest := make([]Record, 0, need)
+	seen := map[string]struct{}{}
+	for _, path := range paths {
+		if len(newest) >= need {
+			break
 		}
-		items = append(items, records[start:end]...)
+		batch, err := s.collectOwnerRecordsFromEnd(path, ownerID, seen, need-len(newest))
+		if err != nil {
+			return Page{}, err
+		}
+		newest = append(newest, batch...)
+	}
+	items := make([]Record, 0, pageSize)
+	hasMore := false
+	if skip < len(newest) {
+		items = newest[skip:]
+		if len(items) > pageSize {
+			hasMore = true
+			items = items[:pageSize]
+		}
+	}
+	total := (page-1)*pageSize + len(items)
+	if hasMore {
+		total++
+	}
+	totalPages := page
+	if hasMore {
+		totalPages = page + 1
+	} else if total == 0 {
+		totalPages = 0
 	}
 	return Page{
 		Items:       items,
@@ -158,31 +185,74 @@ func (s *Store) List(ownerID string, page, pageSize int) (Page, error) {
 		PageSize:    pageSize,
 		Total:       total,
 		TotalPages:  totalPages,
-		HasPrevious: page > 1 && totalPages > 0,
-		HasNext:     totalPages > 0 && page < totalPages,
+		HasPrevious: page > 1,
+		HasNext:     hasMore,
 	}, nil
 }
 
-// IDs returns the IDs already present in the log. It is used by the one-time
-// PostgreSQL migration to make a retry after a process interruption idempotent.
 func (s *Store) IDs() (map[string]struct{}, error) {
 	if s == nil {
 		return nil, errors.New("audit log store is nil")
 	}
-	s.mu.RLock()
-	records, err := s.readRecordsLocked("")
-	s.mu.RUnlock()
+	paths, err := s.listFilePaths()
 	if err != nil {
 		return nil, err
 	}
-	ids := make(map[string]struct{}, len(records))
-	for _, record := range records {
-		ids[record.ID] = struct{}{}
+	ids := make(map[string]struct{})
+	for _, path := range paths {
+		records, err := s.readFileRecords(path)
+		if err != nil {
+			return nil, err
+		}
+		for _, record := range records {
+			ids[record.ID] = struct{}{}
+		}
 	}
 	return ids, nil
 }
 
-func (s *Store) readRecordsLocked(ownerID string) ([]Record, error) {
+func (s *Store) Purge(ownerID string, retainDays int, now time.Time) (PurgeResult, error) {
+	if s == nil {
+		return PurgeResult{}, errors.New("audit log store is nil")
+	}
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return PurgeResult{}, errors.New("audit log owner ID is required")
+	}
+	if retainDays < 1 {
+		return PurgeResult{}, errors.New("audit log retention days must be positive")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	keepFrom := keepFromDate(now, retainDays)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	paths, err := s.listFilePaths()
+	if err != nil {
+		return PurgeResult{}, err
+	}
+	var result PurgeResult
+	for _, path := range paths {
+		day, ok := auditFileDate(path)
+		if !ok || !day.Before(keepFrom) {
+			continue
+		}
+		removed, deleted, err := s.purgeOwnerFromFile(path, ownerID)
+		if err != nil {
+			return result, err
+		}
+		result.RemovedRecords += removed
+		if deleted {
+			result.RemovedFiles++
+		} else if removed > 0 {
+			result.RewrittenFiles++
+		}
+	}
+	return result, nil
+}
+
+func (s *Store) listFilePaths() ([]string, error) {
 	entries, err := os.ReadDir(s.directory)
 	if err != nil {
 		return nil, fmt.Errorf("list audit log files: %w", err)
@@ -198,91 +268,259 @@ func (s *Store) readRecordsLocked(ownerID string) ([]Record, error) {
 		}
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(paths)))
+	return paths, nil
+}
 
-	records := make([]Record, 0)
-	seen := make(map[string]struct{})
-	for _, path := range paths {
-		file, err := os.Open(path)
-		if err != nil {
-			return nil, fmt.Errorf("open audit log file for reading: %w", err)
+func (s *Store) collectOwnerRecordsFromEnd(path, ownerID string, seen map[string]struct{}, limit int) ([]Record, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open audit log file for reading: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat audit log file: %w", err)
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil, nil
+	}
+	lastByte := []byte{0}
+	if _, err := file.ReadAt(lastByte, size-1); err != nil {
+		return nil, fmt.Errorf("inspect audit log file ending: %w", err)
+	}
+	endsWithNewline := lastByte[0] == '\n'
+	collected := make([]Record, 0, limit)
+	var leftover []byte
+	offset := size
+	newestFragment := true
+	for offset > 0 && len(collected) < limit {
+		chunk := int64(reverseReadChunk)
+		if chunk > offset {
+			chunk = offset
 		}
-		info, err := file.Stat()
-		if err != nil {
-			file.Close()
-			return nil, fmt.Errorf("stat audit log file: %w", err)
+		offset -= chunk
+		buf := make([]byte, chunk)
+		if _, err := file.ReadAt(buf, offset); err != nil {
+			return nil, fmt.Errorf("read audit log file: %w", err)
 		}
-		endsWithNewline := true
-		if info.Size() > 0 {
-			lastByte := []byte{0}
-			if _, err := file.ReadAt(lastByte, info.Size()-1); err != nil {
-				file.Close()
-				return nil, fmt.Errorf("inspect audit log file ending: %w", err)
+		buf = append(buf, leftover...)
+		parts := bytes.Split(buf, []byte{'\n'})
+		var complete [][]byte
+		if offset > 0 {
+			leftover = append([]byte(nil), parts[0]...)
+			if len(leftover) > maxRecordBytes+1 {
+				return nil, fmt.Errorf("audit log file %s exceeds %d byte limit", filepath.Base(path), maxRecordBytes)
 			}
-			endsWithNewline = lastByte[0] == '\n'
+			complete = parts[1:]
+		} else {
+			leftover = nil
+			complete = parts
 		}
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 64<<10), maxRecordBytes+1)
-		var pending []byte
-		pendingLine := 0
-		lineNumber := 0
-		appendLine := func(raw []byte, number int, allowTorn bool) error {
-			line := strings.TrimSpace(string(raw))
-			if line == "" {
-				return nil
+		for i := len(complete) - 1; i >= 0; i-- {
+			allowTorn := newestFragment && !endsWithNewline
+			newestFragment = false
+			record, skip, err := decodeAuditLine(path, complete[i], allowTorn)
+			if err != nil {
+				return nil, err
 			}
-			var record Record
-			if err := json.Unmarshal([]byte(line), &record); err != nil {
-				if allowTorn {
-					return nil
-				}
-				return fmt.Errorf("decode audit log file %s line %d: %w", filepath.Base(path), number, err)
-			}
-			if record.ID == "" || record.OwnerID == "" {
-				return fmt.Errorf("audit log file %s line %d is missing id or owner_id", filepath.Base(path), number)
-			}
-			if err := validateRecord(record); err != nil {
-				return fmt.Errorf("audit log file %s line %d is invalid: %w", filepath.Base(path), number, err)
+			if skip {
+				continue
 			}
 			if ownerID != "" && record.OwnerID != ownerID {
-				return nil
+				continue
 			}
 			if _, duplicate := seen[record.ID]; duplicate {
-				return nil
+				continue
 			}
 			seen[record.ID] = struct{}{}
-			records = append(records, record)
-			return nil
-		}
-		for scanner.Scan() {
-			lineNumber++
-			if pending != nil {
-				if err := appendLine(pending, pendingLine, false); err != nil {
-					file.Close()
-					return nil, err
-				}
+			collected = append(collected, record)
+			if len(collected) >= limit {
+				break
 			}
-			pending = append(pending[:0], scanner.Bytes()...)
-			pendingLine = lineNumber
-		}
-		scanErr := scanner.Err()
-		if scanErr == nil && pending != nil {
-			scanErr = appendLine(pending, pendingLine, !endsWithNewline)
-		}
-		closeErr := file.Close()
-		if scanErr != nil {
-			return nil, fmt.Errorf("read audit log file: %w", scanErr)
-		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("close audit log file: %w", closeErr)
 		}
 	}
-	sort.SliceStable(records, func(i, j int) bool {
-		if records[i].CreatedAt.Equal(records[j].CreatedAt) {
-			return records[i].ID > records[j].ID
+	return collected, nil
+}
+
+func (s *Store) readFileRecords(path string) ([]Record, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open audit log file for reading: %w", err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, fmt.Errorf("stat audit log file: %w", err)
+	}
+	endsWithNewline := true
+	if info.Size() > 0 {
+		lastByte := []byte{0}
+		if _, err := file.ReadAt(lastByte, info.Size()-1); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("inspect audit log file ending: %w", err)
 		}
-		return records[i].CreatedAt.After(records[j].CreatedAt)
-	})
+		endsWithNewline = lastByte[0] == '\n'
+	}
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64<<10), maxRecordBytes+1)
+	var pending []byte
+	pendingLine := 0
+	lineNumber := 0
+	records := make([]Record, 0)
+	appendLine := func(raw []byte, number int, allowTorn bool) error {
+		line := strings.TrimSpace(string(raw))
+		if line == "" {
+			return nil
+		}
+		var record Record
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			if allowTorn {
+				return nil
+			}
+			return fmt.Errorf("decode audit log file %s line %d: %w", filepath.Base(path), number, err)
+		}
+		if record.ID == "" || record.OwnerID == "" {
+			return fmt.Errorf("audit log file %s line %d is missing id or owner_id", filepath.Base(path), number)
+		}
+		if err := validateRecord(record); err != nil {
+			return fmt.Errorf("audit log file %s line %d is invalid: %w", filepath.Base(path), number, err)
+		}
+		records = append(records, record)
+		return nil
+	}
+	for scanner.Scan() {
+		lineNumber++
+		if pending != nil {
+			if err := appendLine(pending, pendingLine, false); err != nil {
+				file.Close()
+				return nil, err
+			}
+		}
+		pending = append(pending[:0], scanner.Bytes()...)
+		pendingLine = lineNumber
+	}
+	scanErr := scanner.Err()
+	if scanErr == nil && pending != nil {
+		scanErr = appendLine(pending, pendingLine, !endsWithNewline)
+	}
+	closeErr := file.Close()
+	if scanErr != nil {
+		return nil, fmt.Errorf("read audit log file: %w", scanErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close audit log file: %w", closeErr)
+	}
 	return records, nil
+}
+
+func decodeAuditLine(path string, raw []byte, allowTorn bool) (Record, bool, error) {
+	line := strings.TrimSpace(string(raw))
+	if line == "" {
+		return Record{}, true, nil
+	}
+	if len(line) > maxRecordBytes {
+		return Record{}, false, fmt.Errorf("audit log file %s exceeds %d byte limit", filepath.Base(path), maxRecordBytes)
+	}
+	var record Record
+	if err := json.Unmarshal([]byte(line), &record); err != nil {
+		if allowTorn {
+			return Record{}, true, nil
+		}
+		return Record{}, false, fmt.Errorf("decode audit log file %s: %w", filepath.Base(path), err)
+	}
+	if record.ID == "" || record.OwnerID == "" {
+		return Record{}, false, fmt.Errorf("audit log file %s is missing id or owner_id", filepath.Base(path))
+	}
+	if err := validateRecord(record); err != nil {
+		return Record{}, false, fmt.Errorf("audit log file %s is invalid: %w", filepath.Base(path), err)
+	}
+	return record, false, nil
+}
+
+func (s *Store) purgeOwnerFromFile(path, ownerID string) (int, bool, error) {
+	records, err := s.readFileRecords(path)
+	if err != nil {
+		return 0, false, err
+	}
+	kept := records[:0]
+	removed := 0
+	for _, record := range records {
+		if record.OwnerID == ownerID {
+			removed++
+			continue
+		}
+		kept = append(kept, record)
+	}
+	if removed == 0 {
+		return 0, false, nil
+	}
+	if err := s.replaceFileRecords(path, kept); err != nil {
+		return 0, false, err
+	}
+	return removed, len(kept) == 0, nil
+}
+
+func (s *Store) replaceFileRecords(path string, records []Record) error {
+	if len(records) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove purged audit log file: %w", err)
+		}
+		return nil
+	}
+	tmp := path + ".tmp"
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("create purged audit log file: %w", err)
+	}
+	for _, record := range records {
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			file.Close()
+			_ = os.Remove(tmp)
+			return fmt.Errorf("encode purged audit event: %w", err)
+		}
+		if _, err := file.Write(append(encoded, '\n')); err != nil {
+			file.Close()
+			_ = os.Remove(tmp)
+			return fmt.Errorf("write purged audit log file: %w", err)
+		}
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close purged audit log file: %w", err)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace audit log file: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace audit log file: %w", err)
+	}
+	return nil
+}
+
+func auditFileDate(path string) (time.Time, bool) {
+	name := filepath.Base(path)
+	if !strings.HasPrefix(name, filePrefix) || !strings.HasSuffix(name, fileSuffix) {
+		return time.Time{}, false
+	}
+	stamp := strings.TrimSuffix(strings.TrimPrefix(name, filePrefix), fileSuffix)
+	day, err := time.Parse("2006-01-02", stamp)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return day, true
+}
+
+func keepFromDate(now time.Time, retainDays int) time.Time {
+	utc := now.UTC()
+	today := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
+	return today.AddDate(0, 0, -retainDays+1)
 }
 
 func validateRecord(record Record) error {

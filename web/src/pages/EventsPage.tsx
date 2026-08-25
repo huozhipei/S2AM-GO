@@ -1,10 +1,12 @@
 import { Activity, ChevronDown, ChevronLeft, ChevronRight, ListFilter, RefreshCw, Rows3, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, errorMessage } from "../api";
-import { formatFullDate } from "../lib";
-import type { AuditEventPage } from "../types";
-import { Badge, EmptyState, ErrorState, IconButton, Input, PageHeader, PageLoader, SelectMenu, cx } from "../components/ui";
+import { api, errorMessage, json } from "../api";
+import { formatDate, formatFullDate } from "../lib";
+import type { AuditEventPage, AuditLogSettings } from "../types";
+import { Badge, Button, ConfirmDialog, EmptyState, ErrorState, IconButton, Input, PageHeader, PageLoader, SelectMenu, cx, useToast } from "../components/ui";
 import { eventActionName } from "./OverviewPage";
+
+const retentionPresets = [7, 14, 30];
 
 export function EventsPage() {
   const [eventPage, setEventPage] = useState<AuditEventPage | null>(null);
@@ -15,6 +17,11 @@ export function EventsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
+  const [retention, setRetention] = useState<AuditLogSettings | null>(null);
+  const [retentionDays, setRetentionDays] = useState(14);
+  const [savingRetention, setSavingRetention] = useState(false);
+  const [confirmingPurge, setConfirmingPurge] = useState(false);
+  const { toast } = useToast();
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setEventPage(null);
@@ -36,6 +43,41 @@ export function EventsPage() {
   }, [page, pageSize]);
 
   useEffect(() => { void load(); }, [load]);
+
+  const loadRetention = useCallback(async () => {
+    try {
+      const settings = await api<AuditLogSettings>("/settings/audit-log");
+      setRetention(settings);
+      setRetentionDays(settings.retention_days);
+    } catch (cause) {
+      toast(errorMessage(cause), "error");
+    }
+  }, [toast]);
+
+  useEffect(() => { void loadRetention(); }, [loadRetention]);
+
+  async function saveRetention() {
+    if (retentionDays < 1 || retentionDays > 365) {
+      toast("日志保留天数必须在 1 到 365 之间", "error");
+      return;
+    }
+    setSavingRetention(true);
+    try {
+      const settings = await api<AuditLogSettings>("/settings/audit-log", {
+        method: "PUT",
+        ...json({ retention_days: retentionDays }),
+      });
+      setRetention(settings);
+      setRetentionDays(settings.retention_days);
+      setConfirmingPurge(false);
+      toast(`已保留最近 ${settings.retention_days} 天，清理 ${settings.last_purge_removed_files} 个日志文件 / ${settings.last_purge_removed_records} 条记录`, "success");
+      await load(true);
+    } catch (cause) {
+      toast(errorMessage(cause), "error");
+    } finally {
+      setSavingRetention(false);
+    }
+  }
 
   const visible = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -82,7 +124,29 @@ export function EventsPage() {
           onChange={(value) => { setPageSize(Number(value)); setPage(1); }}
           options={[25, 50, 100, 200].map((size) => ({ value: String(size), label: `每页 ${size} 条` }))}
         />
-        <span className="result-count">当前页 {visible.length} / {eventPage.items.length} · 共 {eventPage.total} 条</span>
+        <span className="result-count">当前页 {visible.length} / {eventPage.items.length}{eventPage.has_next ? " · 还有更多" : ` · 共 ${eventPage.total} 条`}</span>
+      </div>
+
+      <div className="events-retention">
+        <span>日志保留</span>
+        <div className="segmented" role="group" aria-label="日志保留天数">
+          {retentionPresets.map((days) => (
+            <button type="button" key={days} className={retentionDays === days ? "active" : ""} onClick={() => setRetentionDays(days)}>{days} 天</button>
+          ))}
+          <button type="button" className={!retentionPresets.includes(retentionDays) ? "active" : ""} onClick={() => setRetentionDays(retentionPresets.includes(retentionDays) ? 90 : retentionDays)}>自定义</button>
+        </div>
+        {!retentionPresets.includes(retentionDays) ? (
+          <label className="events-retention-custom">
+            <Input type="number" min={1} max={365} value={retentionDays} onChange={(event) => setRetentionDays(Number(event.target.value))} aria-label="自定义保留天数" />
+            <span>天</span>
+          </label>
+        ) : null}
+        <Button size="sm" variant="primary" onClick={() => setConfirmingPurge(true)} disabled={savingRetention} loading={savingRetention}>保存并清理</Button>
+        <span className="events-retention-meta">
+          {retention?.configured
+            ? `当前 ${retention.retention_days} 天${retention.last_purged_at ? ` · 上次清理 ${formatDate(retention.last_purged_at)}` : ""}`
+            : "保存后按此天数删除更早的日志，并每天自动清理"}
+        </span>
       </div>
 
       {visible.length === 0 ? (
@@ -110,7 +174,7 @@ export function EventsPage() {
       )}
 
       <nav className="pagination-bar" aria-label="活动日志分页">
-        <span>第 {eventPage.total_pages ? eventPage.page : 0} / {eventPage.total_pages} 页</span>
+        <span>第 {eventPage.page} 页{eventPage.has_next ? "" : eventPage.total_pages ? ` / ${eventPage.total_pages}` : ""}</span>
         <div>
           <IconButton label="上一页" disabled={!eventPage.has_previous || refreshing} onClick={() => setPage((current) => Math.max(1, current - 1))}>
             <ChevronLeft size={16} />
@@ -120,6 +184,17 @@ export function EventsPage() {
           </IconButton>
         </div>
       </nav>
+
+      <ConfirmDialog
+        open={confirmingPurge}
+        title="按保留天数清理日志"
+        description={`将保留最近 ${retentionDays} 天的活动日志，更早的记录会被删除且不可恢复。`}
+        confirmLabel="保存并清理"
+        danger
+        loading={savingRetention}
+        onConfirm={() => void saveRetention()}
+        onClose={() => !savingRetention && setConfirmingPurge(false)}
+      />
     </div>
   );
 }

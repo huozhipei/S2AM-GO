@@ -47,8 +47,13 @@ export interface Site {
   priority_start: number;
   priority_step: number;
   reconcile_interval_seconds: number;
+  cache_rate_priority_enabled: boolean;
+  cache_rate_window_seconds: number;
+  rate_priority_weight: number;
+  cache_rate_priority_weight: number;
   last_inventory_at?: string;
   last_reconcile_at?: string;
+  last_cache_sample_at?: string;
   account_count: number;
   enabled_automation_count: number;
   created_at: string;
@@ -63,6 +68,10 @@ export interface SiteInput {
   priority_start: number;
   priority_step: number;
   reconcile_interval_seconds: number;
+  cache_rate_priority_enabled: boolean;
+  cache_rate_window_seconds: number;
+  rate_priority_weight: number;
+  cache_rate_priority_weight: number;
 }
 
 export interface GroupSummary {
@@ -194,6 +203,9 @@ export interface Account {
   last_failure_http_status?: number;
   last_rate_sync_at?: string;
   last_error?: string;
+  cache_rate?: number;
+  cache_rate_tokens: number;
+  cache_rate_sampled_at?: string;
   uptime_percent: number | null;
   uptime_successes: number;
   uptime_total: number;
@@ -276,6 +288,14 @@ export interface AuditEventPage {
   total_pages: number;
   has_previous: boolean;
   has_next: boolean;
+}
+
+export interface AuditLogSettings {
+  retention_days: number;
+  configured: boolean;
+  last_purged_at?: string;
+  last_purge_removed_files: number;
+  last_purge_removed_records: number;
 }
 
 export interface SourceGroup {

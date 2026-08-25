@@ -15,14 +15,18 @@ import (
 )
 
 type siteInput struct {
-	Name                     string `json:"name"`
-	BaseURL                  string `json:"base_url"`
-	APIKey                   string `json:"api_key"`
-	Enabled                  *bool  `json:"enabled"`
-	InventoryIntervalSeconds int    `json:"inventory_interval_seconds"`
-	PriorityStart            int    `json:"priority_start"`
-	PriorityStep             int    `json:"priority_step"`
-	ReconcileIntervalSeconds int    `json:"reconcile_interval_seconds"`
+	Name                     string  `json:"name"`
+	BaseURL                  string  `json:"base_url"`
+	APIKey                   string  `json:"api_key"`
+	Enabled                  *bool   `json:"enabled"`
+	InventoryIntervalSeconds int     `json:"inventory_interval_seconds"`
+	PriorityStart            int     `json:"priority_start"`
+	PriorityStep             int     `json:"priority_step"`
+	ReconcileIntervalSeconds int     `json:"reconcile_interval_seconds"`
+	CacheRatePriorityEnabled bool    `json:"cache_rate_priority_enabled"`
+	CacheRateWindowSeconds   int     `json:"cache_rate_window_seconds"`
+	RatePriorityWeight       float64 `json:"rate_priority_weight"`
+	CacheRatePriorityWeight  float64 `json:"cache_rate_priority_weight"`
 }
 
 func normalizeSiteInput(input *siteInput, creating bool) error {
@@ -48,6 +52,13 @@ func normalizeSiteInput(input *siteInput, creating bool) error {
 	if input.ReconcileIntervalSeconds == 0 {
 		input.ReconcileIntervalSeconds = 60
 	}
+	if input.CacheRateWindowSeconds == 0 {
+		input.CacheRateWindowSeconds = defaultCacheRateWindowSeconds
+	}
+	if input.RatePriorityWeight == 0 && input.CacheRatePriorityWeight == 0 {
+		input.RatePriorityWeight = 1
+		input.CacheRatePriorityWeight = 1
+	}
 	if input.InventoryIntervalSeconds < 30 || input.InventoryIntervalSeconds > 86400 {
 		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_INTERVAL", Message: "库存同步间隔必须为 30 到 86400 秒"}
 	}
@@ -57,13 +68,23 @@ func normalizeSiteInput(input *siteInput, creating bool) error {
 	if input.ReconcileIntervalSeconds < 10 || input.ReconcileIntervalSeconds > 86400 {
 		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_INTERVAL", Message: "排序执行间隔必须为 10 到 86400 秒"}
 	}
+	if input.CacheRateWindowSeconds < minCacheRateWindowSeconds || input.CacheRateWindowSeconds > maxCacheRateWindowSeconds {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_CACHE_WINDOW", Message: "缓存率统计窗口必须为 300 到 86400 秒"}
+	}
+	if !isFinite(input.RatePriorityWeight) || input.RatePriorityWeight < 0 || input.RatePriorityWeight > maxPriorityWeight {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_PRIORITY_WEIGHT", Message: "倍率权重必须为 0 到 100"}
+	}
+	if !isFinite(input.CacheRatePriorityWeight) || input.CacheRatePriorityWeight < 0 || input.CacheRatePriorityWeight > maxPriorityWeight {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_PRIORITY_WEIGHT", Message: "缓存率权重必须为 0 到 100"}
+	}
 	return nil
 }
 
 const siteSelect = `
 	SELECT s.id,s.owner_id,s.name,s.base_url,s.enabled,s.connection_state,s.last_error,s.version_hint,
 	       s.inventory_interval_seconds,s.priority_start,s.priority_step,s.reconcile_interval_seconds,
-	       s.last_inventory_at,s.last_reconcile_at,
+	       s.cache_rate_priority_enabled,s.cache_rate_window_seconds,s.rate_priority_weight,s.cache_rate_priority_weight,
+	       s.last_inventory_at,s.last_reconcile_at,s.last_cache_sample_at,
 	       count(a.id) FILTER (WHERE a.deleted_at IS NULL),
 	       count(a.id) FILTER (WHERE a.deleted_at IS NULL AND (a.health_enabled OR a.rate_sync_enabled OR a.priority_enabled OR a.guard_enabled)),
 	       s.created_at
@@ -73,7 +94,8 @@ func scanSite(row pgx.Row) (Site, error) {
 	var site Site
 	err := row.Scan(&site.ID, &site.OwnerID, &site.Name, &site.BaseURL, &site.Enabled, &site.ConnectionState, &site.LastError, &site.VersionHint,
 		&site.InventoryIntervalSeconds, &site.PriorityStart, &site.PriorityStep, &site.ReconcileIntervalSeconds,
-		&site.LastInventoryAt, &site.LastReconcileAt, &site.AccountCount, &site.EnabledAutomationCount, &site.CreatedAt)
+		&site.CacheRatePriorityEnabled, &site.CacheRateWindowSeconds, &site.RatePriorityWeight, &site.CacheRatePriorityWeight,
+		&site.LastInventoryAt, &site.LastReconcileAt, &site.LastCacheSampleAt, &site.AccountCount, &site.EnabledAutomationCount, &site.CreatedAt)
 	return site, err
 }
 
@@ -115,8 +137,8 @@ func (a *App) createSite(w http.ResponseWriter, r *http.Request) error {
 		enabled = *input.Enabled
 	}
 	_, err = a.db.Exec(r.Context(), `
-		INSERT INTO sites(id,owner_id,name,base_url,api_key_ciphertext,enabled,inventory_interval_seconds,priority_start,priority_step,reconcile_interval_seconds)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, siteID, identity.ID, input.Name, input.BaseURL, sealed, enabled, input.InventoryIntervalSeconds, input.PriorityStart, input.PriorityStep, input.ReconcileIntervalSeconds)
+		INSERT INTO sites(id,owner_id,name,base_url,api_key_ciphertext,enabled,inventory_interval_seconds,priority_start,priority_step,reconcile_interval_seconds,cache_rate_priority_enabled,cache_rate_window_seconds,rate_priority_weight,cache_rate_priority_weight,next_cache_sample_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now())`, siteID, identity.ID, input.Name, input.BaseURL, sealed, enabled, input.InventoryIntervalSeconds, input.PriorityStart, input.PriorityStep, input.ReconcileIntervalSeconds, input.CacheRatePriorityEnabled, input.CacheRateWindowSeconds, input.RatePriorityWeight, input.CacheRatePriorityWeight)
 	if err != nil {
 		if strings.Contains(err.Error(), "sites_owner_id_base_url_key") {
 			return &apiError{Status: http.StatusConflict, Code: "SITE_EXISTS", Message: "该站点地址已经存在"}
@@ -163,8 +185,10 @@ func (a *App) updateSite(w http.ResponseWriter, r *http.Request) error {
 		 api_key_ciphertext=CASE WHEN $5<>'' THEN $5 ELSE api_key_ciphertext END,
 		 enabled=CASE WHEN $6::boolean THEN $7 ELSE enabled END,
 		 inventory_interval_seconds=$8,priority_start=$9,priority_step=$10,reconcile_interval_seconds=$11,
-		 next_inventory_at=LEAST(next_inventory_at,now()),next_reconcile_at=LEAST(next_reconcile_at,now()),updated_at=now()
-		WHERE id=$1 AND owner_id=$2`, siteID, identity.ID, input.Name, input.BaseURL, sealed, input.Enabled != nil, boolValue(input.Enabled), input.InventoryIntervalSeconds, input.PriorityStart, input.PriorityStep, input.ReconcileIntervalSeconds)
+		 cache_rate_priority_enabled=$12,cache_rate_window_seconds=$13,rate_priority_weight=$14,cache_rate_priority_weight=$15,
+		 next_inventory_at=LEAST(next_inventory_at,now()),next_reconcile_at=LEAST(next_reconcile_at,now()),
+		 next_cache_sample_at=CASE WHEN $12 THEN LEAST(next_cache_sample_at,now()) ELSE next_cache_sample_at END,updated_at=now()
+		WHERE id=$1 AND owner_id=$2`, siteID, identity.ID, input.Name, input.BaseURL, sealed, input.Enabled != nil, boolValue(input.Enabled), input.InventoryIntervalSeconds, input.PriorityStart, input.PriorityStep, input.ReconcileIntervalSeconds, input.CacheRatePriorityEnabled, input.CacheRateWindowSeconds, input.RatePriorityWeight, input.CacheRatePriorityWeight)
 	if err != nil {
 		return err
 	}

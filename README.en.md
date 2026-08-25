@@ -6,7 +6,7 @@
 
 S2AM-GO is a lightweight account scheduling and operations console for Sub2API. The backend is written in Go, while the React/Vite frontend is embedded into the same binary. PostgreSQL is the only runtime dependency, and the default listen port is `33777`.
 
-This edition intentionally removes the old "smart scheduling" behavior. It does not calculate or modify capacity fields such as `concurrency` or `load_factor`. It focuses on account health checks and managed pause/recovery, upstream balance display, rate synchronization, rate-based priority ordering, group-rate protection, group-rate tracking, and independent account-level controls for those workflows.
+This edition intentionally removes the old "smart scheduling" behavior. It does not calculate or modify capacity fields such as `concurrency` or `load_factor`. It focuses on account health checks and managed pause/recovery, upstream balance display, rate synchronization, rate-based priority ordering, optional recent cache-rate weighting, group-rate protection, group-rate tracking, and independent account-level controls for those workflows.
 
 > S2AM-GO modifies real Sub2API account fields such as `schedulable`, `rate_multiplier`, and `priority` through the Admin API. Validate the target version, permissions, and rates on test accounts before enabling automation in production.
 
@@ -74,6 +74,7 @@ Custom expressions support arithmetic, source variables such as `r0`, aggregate 
 - Equal rates receive equal priorities.
 - Accounts without a valid rate or with ordering disabled retain their manual priority.
 - Optional `gt` or `gte` group protection moves accounts to a configured guard priority when their rate reaches or exceeds a group rate.
+- Sites can also enable cache-rate ordering. S2AM-GO samples Sub2API `/api/v1/admin/usage/stats` and computes `cache_rate = cache_read / (input + cache_creation + cache_read)` over a configurable window (default 1 hour). Combined score is `rate_weight * rate + cache_weight * (1 - cache_rate)`; lower scores get higher scheduling priority. With default weights of `1`, a `1.0` rate gap is comparable to a 100% cache-rate gap. Cache-rate weight `0` restores rate-only ordering.
 
 ### Multi-user isolation and file audit logs
 

@@ -172,6 +172,14 @@ type BillingResult struct {
 	Endpoint                string
 }
 
+type AccountUsageStats struct {
+	TotalRequests            int64 `json:"total_requests"`
+	TotalInputTokens         int64 `json:"total_input_tokens"`
+	TotalOutputTokens        int64 `json:"total_output_tokens"`
+	TotalCacheCreationTokens int64 `json:"total_cache_creation_tokens"`
+	TotalCacheReadTokens     int64 `json:"total_cache_read_tokens"`
+}
+
 func NewSub2Client(rawURL, apiKey string, client *http.Client) (*Sub2Client, error) {
 	baseURL, err := NormalizeBaseURL(rawURL)
 	if err != nil {
@@ -824,6 +832,30 @@ func (c *Sub2Client) ProbeBilling(ctx context.Context, accountID int64) (Billing
 		return BillingResult{}, errors.New("Sub2API billing probe returned an invalid effective_rate_multiplier")
 	}
 	return BillingResult{Status: status, EffectiveRateMultiplier: rate, Endpoint: path}, nil
+}
+
+func (c *Sub2Client) AccountUsageStats(ctx context.Context, accountID int64) (AccountUsageStats, error) {
+	if accountID <= 0 {
+		return AccountUsageStats{}, errors.New("Sub2API account ID must be positive")
+	}
+	query := url.Values{}
+	query.Set("account_id", strconv.FormatInt(accountID, 10))
+	query.Set("period", "today")
+	query.Set("nocache", "true")
+	raw, err := c.request(ctx, http.MethodGet, "/usage/stats?"+query.Encode(), nil, "application/json")
+	if err != nil {
+		return AccountUsageStats{}, err
+	}
+	stats, err := decodeObject[AccountUsageStats](raw)
+	if err != nil {
+		return AccountUsageStats{}, err
+	}
+	stats.TotalRequests = max(stats.TotalRequests, 0)
+	stats.TotalInputTokens = max(stats.TotalInputTokens, 0)
+	stats.TotalOutputTokens = max(stats.TotalOutputTokens, 0)
+	stats.TotalCacheCreationTokens = max(stats.TotalCacheCreationTokens, 0)
+	stats.TotalCacheReadTokens = max(stats.TotalCacheReadTokens, 0)
+	return stats, nil
 }
 
 func (c *Sub2Client) Version(ctx context.Context) string {

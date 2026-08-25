@@ -24,8 +24,13 @@ type Site struct {
 	PriorityStart            int        `json:"priority_start"`
 	PriorityStep             int        `json:"priority_step"`
 	ReconcileIntervalSeconds int        `json:"reconcile_interval_seconds"`
+	CacheRatePriorityEnabled bool       `json:"cache_rate_priority_enabled"`
+	CacheRateWindowSeconds   int        `json:"cache_rate_window_seconds"`
+	RatePriorityWeight       float64    `json:"rate_priority_weight"`
+	CacheRatePriorityWeight  float64    `json:"cache_rate_priority_weight"`
 	LastInventoryAt          *time.Time `json:"last_inventory_at,omitempty"`
 	LastReconcileAt          *time.Time `json:"last_reconcile_at,omitempty"`
+	LastCacheSampleAt        *time.Time `json:"last_cache_sample_at,omitempty"`
 	AccountCount             int        `json:"account_count"`
 	EnabledAutomationCount   int        `json:"enabled_automation_count"`
 	CreatedAt                time.Time  `json:"created_at"`
@@ -88,6 +93,9 @@ type Account struct {
 	LastFailureHTTPStatus        *int           `json:"last_failure_http_status,omitempty"`
 	LastRateSyncAt               *time.Time     `json:"last_rate_sync_at,omitempty"`
 	LastError                    *string        `json:"last_error,omitempty"`
+	CacheRate                    *float64       `json:"cache_rate,omitempty"`
+	CacheRateTokens              int64          `json:"cache_rate_tokens"`
+	CacheRateSampledAt           *time.Time     `json:"cache_rate_sampled_at,omitempty"`
 	UptimePercent                *float64       `json:"uptime_percent"`
 	UptimeSuccesses              int            `json:"uptime_successes"`
 	UptimeTotal                  int            `json:"uptime_total"`

@@ -153,3 +153,84 @@ func TestStoreSerializesConcurrentAppends(t *testing.T) {
 		t.Fatalf("expected %d records, got %+v", count, page)
 	}
 }
+
+func TestStoreListPagesNewestRecordsWithoutFullScan(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, time.August, 24, 0, 0, 0, 0, time.UTC)
+	const total = 4000
+	for index := 0; index < total; index++ {
+		if err := store.Append(Record{
+			ID:        fmt.Sprintf("event-%04d", index),
+			OwnerID:   "owner",
+			Action:    "bulk",
+			Outcome:   "success",
+			CreatedAt: base.Add(time.Duration(index) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := store.List("owner", 1, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.HasNext || len(first.Items) != 5 || first.Items[0].ID != "event-3999" || first.Items[4].ID != "event-3995" {
+		t.Fatalf("unexpected newest page: %+v", first.Items)
+	}
+	second, err := store.List("owner", 2, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Items[0].ID != "event-3994" || !second.HasPrevious {
+		t.Fatalf("unexpected second page: %+v", second.Items)
+	}
+	last, err := store.List("owner", 800, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last.HasNext || !last.HasPrevious || len(last.Items) != 5 || last.Items[0].ID != "event-0004" || last.Items[4].ID != "event-0000" {
+		t.Fatalf("unexpected last page: %+v", last)
+	}
+}
+
+func TestStorePurgeRemovesOnlyExpiredOwnerFiles(t *testing.T) {
+	store, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, time.August, 24, 15, 0, 0, 0, time.UTC)
+	records := []Record{
+		{ID: "keep-a", OwnerID: "owner-a", Action: "keep", Outcome: "success", CreatedAt: now.AddDate(0, 0, -2)},
+		{ID: "old-a", OwnerID: "owner-a", Action: "old", Outcome: "success", CreatedAt: now.AddDate(0, 0, -10)},
+		{ID: "old-b", OwnerID: "owner-b", Action: "old", Outcome: "success", CreatedAt: now.AddDate(0, 0, -10)},
+		{ID: "older-a", OwnerID: "owner-a", Action: "older", Outcome: "success", CreatedAt: now.AddDate(0, 0, -20)},
+	}
+	for _, record := range records {
+		if err := store.Append(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := store.Purge("owner-a", 7, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RemovedRecords != 2 || result.RemovedFiles != 1 || result.RewrittenFiles != 1 {
+		t.Fatalf("unexpected purge result: %+v", result)
+	}
+	keptA, err := store.List("owner-a", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keptA.Items) != 1 || keptA.Items[0].ID != "keep-a" || keptA.HasNext {
+		t.Fatalf("owner-a should only keep recent logs: %+v", keptA)
+	}
+	keptB, err := store.List("owner-b", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keptB.Items) != 1 || keptB.Items[0].ID != "old-b" {
+		t.Fatalf("owner-b logs must be retained: %+v", keptB)
+	}
+}

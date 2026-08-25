@@ -11,6 +11,7 @@ import {
   Pencil,
   Play,
   Power,
+  Percent,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -223,7 +224,7 @@ export function AccountsPage() {
     }
   }
 
-  async function runAccountAction(account: Account, action: "probe" | "rate-sync") {
+  async function runAccountAction(account: Account, action: "probe" | "rate-sync" | "cache-sample") {
     setBusy(`${account.id}:${action}`);
     try {
       if (action === "probe") {
@@ -235,11 +236,15 @@ export function AccountsPage() {
         } else {
           toast(`测活失败${result.paused ? " · 已暂停调度" : ""}：${result.message || "上游未通过检测"}`, "error");
         }
-      } else {
+      } else if (action === "rate-sync") {
         const response = await api<RateSyncResponse>(`/accounts/${account.id}/rate-sync`, { method: "POST" });
         replaceAccount(response.account);
         await loadFilterOptions();
         toast(`倍率已写回：${formatRate(response.result.effective_rate)}（源站 ${formatRate(response.result.source_rate)}）`, "success");
+      } else {
+        const response = await api<{ account: Account }>(`/accounts/${account.id}/cache-sample`, { method: "POST" });
+        replaceAccount(response.account);
+        toast(response.account.cache_rate != null ? `缓存率 ${formatPercent(response.account.cache_rate * 100)}` : "已采样，窗口内暂无有效缓存率", "success");
       }
     } catch (cause) {
       toast(errorMessage(cause), "error");
@@ -374,7 +379,7 @@ export function AccountsPage() {
                 onChange={(selected) => setSelectedIDs(selected ? accounts.map((account) => account.id) : [])}
               />
               账号
-            </span><span>探测</span><span>倍率</span><span>余额</span><span>优先级</span><span>自动化</span><span className="sr-only">操作</span>
+            </span><span>探测</span><span>倍率</span><span>缓存率</span><span>余额</span><span>优先级</span><span>自动化</span><span className="sr-only">操作</span>
           </div>
           {accounts.map((account) => {
             const sourceBaseURL = effectiveSourceBaseURL(account);
@@ -426,6 +431,10 @@ export function AccountsPage() {
                 <strong>{formatRate(account.rate_multiplier)}</strong>
                 <span>{account.source_type === "newapi" ? "NewAPI" : "Sub2API"}{account.source_rate_multiplier != null ? ` · 源 ${formatRate(account.source_rate_multiplier)}` : ""}</span>
               </div>
+              <div className="account-cache" role="cell" title={account.cache_rate_tokens ? `${account.cache_rate_tokens} tokens` : undefined}>
+                <strong>{account.cache_rate != null ? formatPercent(account.cache_rate * 100) : "暂无"}</strong>
+                <span>{account.cache_rate_sampled_at ? formatDate(account.cache_rate_sampled_at) : "尚未采样"}</span>
+              </div>
               <AccountBalanceValue balance={balances[account.id]} requestError={balanceError} />
               <div className="account-priority" role="cell">
                 <strong>{account.priority}</strong>
@@ -443,6 +452,9 @@ export function AccountsPage() {
                 </IconButton>
                 <IconButton label="立即同步倍率" onClick={() => void runAccountAction(account, "rate-sync")} disabled={Boolean(busy)}>
                   <Gauge size={16} className={busy === `${account.id}:rate-sync` ? "spin" : undefined} />
+                </IconButton>
+                <IconButton label="采样缓存率" onClick={() => void runAccountAction(account, "cache-sample")} disabled={Boolean(busy)}>
+                  <Percent size={16} className={busy === `${account.id}:cache-sample` ? "spin" : undefined} />
                 </IconButton>
                 <IconButton label="账号设置" onClick={() => setEditing(account)}><Pencil size={16} /></IconButton>
               </div>
@@ -686,7 +698,7 @@ function BulkAccountSettingsModal({ accounts, open, onClose, onSaved }: {
           onApply={(checked) => setSection("priority", checked)}
         >
           <div className="setting-inline"><span>启用全局优先级排序</span><Switch checked={values.priority_enabled} onChange={(checked) => update("priority_enabled", checked)} label="启用全局优先级排序" /></div>
-          <div className="source-summary"><SlidersHorizontal size={16} /><span>按各账号倍率参与所属站点的全局排序</span></div>
+          <div className="source-summary"><SlidersHorizontal size={16} /><span>按站点规则排序：低倍率优先，可叠加近期缓存率权重</span></div>
         </BulkAutomationSection>
 
         <BulkAutomationSection
@@ -1063,7 +1075,7 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
             checked={values.priority_enabled}
             onChange={(checked) => update("priority_enabled", checked)}
           >
-            <div className="source-summary"><SlidersHorizontal size={16} /><span>按本站账号倍率升序参与所属站点的全局排序</span></div>
+            <div className="source-summary"><SlidersHorizontal size={16} /><span>按站点规则写回优先级：低倍率优先，可叠加近期缓存率权重</span></div>
           </AutomationSection>
 
           <AutomationSection

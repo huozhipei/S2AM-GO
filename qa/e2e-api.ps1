@@ -1113,7 +1113,51 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     Assert-True ([bool]$Account101.guard_holding) "equal group ratio must activate gte guard"
     Assert-Equal 999 ([int]$Account101.priority) "guard must raise the priority number to configured value"
 
+    Write-Step "checking cache-rate weighted priority ordering"
+    $UnguardSettings = New-AccountSettings @{
+        health_enabled = $true
+        rate_sync_enabled = $true
+        recharge_ratio = 1.5
+        priority_enabled = $true
+        guard_enabled = $false
+    }
+    [void](Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/accounts/$($Account101.id)/settings" -Body $UnguardSettings)
+    $SiteCachePayload = @{
+        name                           = "QA fixture"
+        base_url                       = $MockBaseUrl
+        api_key                        = ""
+        enabled                        = $false
+        inventory_interval_seconds     = 300
+        priority_start                 = 1
+        priority_step                  = 10
+        reconcile_interval_seconds     = 60
+        cache_rate_priority_enabled    = $true
+        cache_rate_window_seconds      = 1800
+        rate_priority_weight           = 0
+        cache_rate_priority_weight     = 1
+    }
+    $UpdatedSite = Invoke-AppAPI -Session $AdminSession -Method PATCH -Path "/sites/$SiteID/" -Body $SiteCachePayload
+    Assert-True ([bool]$UpdatedSite.JSON.data.cache_rate_priority_enabled) "site cache-rate priority must be enabled"
+    Assert-Equal 1800 ([int]$UpdatedSite.JSON.data.cache_rate_window_seconds) "site cache-rate window"
+    Assert-Near 0 ([double]$UpdatedSite.JSON.data.rate_priority_weight) "rate weight can be zero"
+    Assert-Near 1 ([double]$UpdatedSite.JSON.data.cache_rate_priority_weight) "cache-rate weight"
+    [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/101" -Body @{ usage = @{ requests = 4; input_tokens = 10; output_tokens = 0; cache_creation_tokens = 0; cache_read_tokens = 90 } })
+    [void](Invoke-HTTPJSON -Session $ControlSession -Method POST -Url "$MockBaseUrl/control/102" -Body @{ usage = @{ requests = 4; input_tokens = 90; output_tokens = 0; cache_creation_tokens = 0; cache_read_tokens = 10 } })
+    [void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/cache-sample")
+    [void](Invoke-AppAPI -Session $AdminSession -Method POST -Path "/sites/$SiteID/reconcile")
+    $Accounts = Get-AppAccounts -Session $AdminSession
+    $Account101 = Get-AccountByRemoteID $Accounts 101
+    $Account102 = Get-AccountByRemoteID $Accounts 102
+    Assert-Near 0.9 ([double]$Account101.cache_rate) "high cache-rate account snapshot"
+    Assert-Near 0.1 ([double]$Account102.cache_rate) "low cache-rate account snapshot"
+    Assert-Equal 1 ([int]$Account101.priority) "higher cache rate must receive higher global priority when cache weight dominates"
+    Assert-Equal 11 ([int]$Account102.priority) "lower cache rate must receive the next priority rank"
+    $SiteCachePayload.cache_rate_priority_enabled = $false
+    $SiteCachePayload.rate_priority_weight = 1
+    [void](Invoke-AppAPI -Session $AdminSession -Method PATCH -Path "/sites/$SiteID/" -Body $SiteCachePayload)
+
     Write-Step "checking account platform/group filters and managed group rates"
+
     $FilterOptions = (Invoke-AppAPI -Session $AdminSession -Method GET -Path "/accounts/filter-options").JSON.data
     Assert-Count 2 $FilterOptions.platforms "tenant platform filter options"
 	Assert-True (@($FilterOptions.platforms) -contains "openai") "platform filter options must normalize case and surrounding whitespace"
@@ -1172,6 +1216,22 @@ VALUES('$LegacyEventID','$($Setup.JSON.data.id)','$($Setup.JSON.data.id)','$Site
     Assert-Equal "INVALID_PAGE_SIZE" $InvalidEventPageSize.JSON.error.code "invalid event page-size validation"
     $LegacyLimit = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/events?limit=8"
     Assert-Equal 8 ([int]$LegacyLimit.JSON.data.page_size) "legacy limit query alias"
+
+    Write-Step "checking audit log retention settings"
+    $DefaultAuditLog = Invoke-AppAPI -Session $AdminSession -Method GET -Path "/settings/audit-log"
+    Assert-Equal 14 ([int]$DefaultAuditLog.JSON.data.retention_days) "default audit log retention"
+    Assert-True (-not [bool]$DefaultAuditLog.JSON.data.configured) "audit log retention must start unconfigured"
+    $InvalidAuditLog = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/settings/audit-log" -ExpectedStatus @(400) -Body @{
+        retention_days = 0
+    }
+    Assert-Equal "INVALID_AUDIT_LOG_RETENTION" $InvalidAuditLog.JSON.error.code "audit log retention validation"
+    $UnconfiguredPurge = Invoke-AppAPI -Session $AdminSession -Method POST -Path "/settings/audit-log/purge" -ExpectedStatus @(400)
+    Assert-Equal "AUDIT_LOG_RETENTION_REQUIRED" $UnconfiguredPurge.JSON.error.code "purge requires saved retention"
+    $SavedAuditLog = Invoke-AppAPI -Session $AdminSession -Method PUT -Path "/settings/audit-log" -Body @{
+        retention_days = 7
+    }
+    Assert-True ([bool]$SavedAuditLog.JSON.data.configured) "audit log retention must be saved"
+    Assert-Equal 7 ([int]$SavedAuditLog.JSON.data.retention_days) "saved audit log retention"
 
     $RenamedSitePayload = $SitePayload.Clone()
     $RenamedSitePayload.name = "QA fixture renamed"

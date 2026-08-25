@@ -4,6 +4,7 @@ import {
   CloudCog,
   KeyRound,
   Pencil,
+  Percent,
   Plus,
   RefreshCw,
   Server,
@@ -40,6 +41,10 @@ const newSite: SiteInput = {
   priority_start: 1,
   priority_step: 1,
   reconcile_interval_seconds: 60,
+  cache_rate_priority_enabled: false,
+  cache_rate_window_seconds: 3600,
+  rate_priority_weight: 1,
+  cache_rate_priority_weight: 1,
 };
 
 function fromSite(site: Site): SiteInput {
@@ -52,6 +57,10 @@ function fromSite(site: Site): SiteInput {
     priority_start: site.priority_start,
     priority_step: site.priority_step,
     reconcile_interval_seconds: site.reconcile_interval_seconds,
+    cache_rate_priority_enabled: site.cache_rate_priority_enabled,
+    cache_rate_window_seconds: site.cache_rate_window_seconds,
+    rate_priority_weight: site.rate_priority_weight,
+    cache_rate_priority_weight: site.cache_rate_priority_weight,
   };
 }
 
@@ -101,7 +110,7 @@ export function SitesPage() {
     }
   }
 
-  async function runAction(site: Site, action: "test" | "sync" | "reconcile") {
+  async function runAction(site: Site, action: "test" | "sync" | "reconcile" | "cache-sample") {
     setBusy(`${site.id}:${action}`);
     try {
       const result = await api<Site | { healthy: boolean; groups: number; version?: string }>(`/sites/${site.id}/${action}`, { method: "POST" });
@@ -113,6 +122,10 @@ export function SitesPage() {
         const updated = result as Site;
         setSites((current) => current?.map((item) => item.id === updated.id ? updated : item) ?? null);
         toast("账号与分组库存已同步", "success");
+      } else if (action === "cache-sample") {
+        const updated = result as Site;
+        setSites((current) => current?.map((item) => item.id === updated.id ? updated : item) ?? null);
+        toast("缓存率采样完成", "success");
       } else {
         const reconciled = result as unknown as { evaluated: number; changed: number; failed: number };
         toast(`排序完成：检查 ${reconciled.evaluated} 个，更新 ${reconciled.changed} 个${reconciled.failed ? `，失败 ${reconciled.failed} 个` : ""}`, reconciled.failed ? "info" : "success");
@@ -198,6 +211,7 @@ export function SitesPage() {
                 <div className="site-timestamps">
                   <span>库存同步 <time>{formatDate(site.last_inventory_at)}</time></span>
                   <span>优先级排序 <time>{formatDate(site.last_reconcile_at)}</time></span>
+                  {site.cache_rate_priority_enabled ? <span>缓存率采样 <time>{formatDate(site.last_cache_sample_at)}</time></span> : null}
                 </div>
                 <div className="site-toggle">
                   <Switch checked={site.enabled} onChange={(enabled) => void toggleSite(site, enabled)} label={`${site.enabled ? "停用" : "启用"}${site.name}`} disabled={busy.startsWith(site.id)} />
@@ -211,6 +225,9 @@ export function SitesPage() {
                   </IconButton>
                   <IconButton label="执行优先级排序" onClick={() => void runAction(site, "reconcile")} disabled={Boolean(busy)}>
                     <ArrowDownUp size={16} className={busy === `${site.id}:reconcile` ? "spin" : undefined} />
+                  </IconButton>
+                  <IconButton label="采样缓存率" onClick={() => void runAction(site, "cache-sample")} disabled={Boolean(busy)}>
+                    <Percent size={16} className={busy === `${site.id}:cache-sample` ? "spin" : undefined} />
                   </IconButton>
                   <IconButton label="编辑站点" onClick={() => setEditor({ site, values: fromSite(site) })}><Pencil size={16} /></IconButton>
                   <IconButton label="删除站点" danger onClick={() => setDeleting(site)}><Trash2 size={16} /></IconButton>
@@ -265,6 +282,28 @@ export function SitesPage() {
                 <NumberInput value={editor.values.priority_step} min={1} max={100_000} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, priority_step: value } })} />
               </Field>
             </div>
+            <div className="form-divider"><Percent size={15} /><span>缓存率排序</span></div>
+            <div className="setting-inline"><span>按近期缓存率影响优先级</span><Switch checked={editor.values.cache_rate_priority_enabled} onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, cache_rate_priority_enabled: checked } })} label="启用缓存率排序" /></div>
+            <Field label="统计窗口" hint="300 至 86400 秒，可直接选择 30 分钟或 1 小时">
+              <div className="segmented" role="group" aria-label="缓存率统计窗口">
+                <button type="button" className={editor.values.cache_rate_window_seconds === 1800 ? "active" : ""} onClick={() => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: 1800 } })}>30 分钟</button>
+                <button type="button" className={editor.values.cache_rate_window_seconds === 3600 ? "active" : ""} onClick={() => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: 3600 } })}>1 小时</button>
+                <button type="button" className={editor.values.cache_rate_window_seconds !== 1800 && editor.values.cache_rate_window_seconds !== 3600 ? "active" : ""} onClick={() => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: editor.values.cache_rate_window_seconds === 1800 || editor.values.cache_rate_window_seconds === 3600 ? 7200 : editor.values.cache_rate_window_seconds } })}>自定义</button>
+              </div>
+            </Field>
+            {editor.values.cache_rate_window_seconds !== 1800 && editor.values.cache_rate_window_seconds !== 3600 ? (
+              <Field label="自定义窗口" hint="秒">
+                <NumberInput value={editor.values.cache_rate_window_seconds} min={300} max={86400} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: value } })} />
+              </Field>
+            ) : null}
+            <div className="form-grid two">
+              <Field label="倍率权重" hint="0 至 100，越大越偏向低倍率">
+                <NumberInput value={editor.values.rate_priority_weight} min={0} max={100} step="any" onChange={(value) => setEditor({ ...editor, values: { ...editor.values, rate_priority_weight: value } })} />
+              </Field>
+              <Field label="缓存率权重" hint="0 至 100，越大越偏向高缓存率">
+                <NumberInput value={editor.values.cache_rate_priority_weight} min={0} max={100} step="any" onChange={(value) => setEditor({ ...editor, values: { ...editor.values, cache_rate_priority_weight: value } })} />
+              </Field>
+            </div>
           </form>
         ) : null}
       </Modal>
@@ -283,8 +322,8 @@ export function SitesPage() {
   );
 }
 
-function NumberInput({ value, onChange, min, max }: { value: number; onChange: (value: number) => void; min: number; max: number }) {
-  return <Input type="number" value={value} min={min} max={max} onChange={(event) => onChange(Number(event.target.value))} />;
+function NumberInput({ value, onChange, min, max, step }: { value: number; onChange: (value: number) => void; min: number; max: number; step?: string }) {
+  return <Input type="number" value={value} min={min} max={max} step={step} onChange={(event) => onChange(Number(event.target.value))} />;
 }
 
 function connectionState(state: string): { label: string; tone: "neutral" | "success" | "warning" | "danger" } {

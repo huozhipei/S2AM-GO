@@ -459,3 +459,30 @@ func TestSub2HTTPErrorPreservesStatusWithoutLeakingBodyInErrorString(t *testing.
 		t.Fatalf("unexpected error detail behavior: %q / %q", err.Error(), httpErr.Detail)
 	}
 }
+
+func TestSub2ClientAccountUsageStatsReadsTodayWindow(t *testing.T) {
+	client, server := newSub2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/admin/usage/stats" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if r.URL.Query().Get("account_id") != "101" || r.URL.Query().Get("period") != "today" || r.URL.Query().Get("nocache") != "true" {
+			t.Errorf("query = %s", r.URL.RawQuery)
+		}
+		writeSub2Envelope(t, w, map[string]any{
+			"total_requests":              4,
+			"total_input_tokens":          10,
+			"total_output_tokens":         2,
+			"total_cache_creation_tokens": 5,
+			"total_cache_read_tokens":     85,
+		})
+	}, "")
+	defer server.Close()
+
+	stats, err := client.AccountUsageStats(context.Background(), 101)
+	if err != nil {
+		t.Fatalf("AccountUsageStats: %v", err)
+	}
+	if stats.TotalInputTokens != 10 || stats.TotalCacheCreationTokens != 5 || stats.TotalCacheReadTokens != 85 {
+		t.Fatalf("stats = %#v", stats)
+	}
+}

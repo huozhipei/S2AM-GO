@@ -42,6 +42,7 @@ const actionNames: Record<string, string> = {
   "user.create": "创建用户",
   "user.update": "更新用户",
   "user.delete": "删除用户",
+  "audit_log.settings.update": "更新日志保留",
 };
 
 export function eventActionName(action: string): string {
@@ -52,6 +53,7 @@ export function OverviewPage() {
   const [data, setData] = useState<OverviewData | null>(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [eventsLoading, setEventsLoading] = useState(true);
   const { toast } = useToast();
 
   const load = useCallback(async (quiet = false) => {
@@ -59,12 +61,20 @@ export function OverviewPage() {
     setError("");
     setRefreshing(quiet);
     try {
-      const [overview, eventPage, sites] = await Promise.all([
+      const [overview, sites] = await Promise.all([
         api<Overview>("/overview"),
-        api<AuditEventPage>("/events?page=1&page_size=8"),
         api<Site[]>("/sites"),
       ]);
-      setData({ overview, events: eventPage.items, sites });
+      setData((current) => current && quiet ? { ...current, overview, sites } : { overview, events: [], sites });
+      setEventsLoading(true);
+      try {
+        const eventPage = await api<AuditEventPage>("/events?page=1&page_size=8");
+        setData((current) => current ? { ...current, events: eventPage.items } : { overview, events: eventPage.items, sites });
+      } catch {
+        // Recent events are auxiliary; keep the rest of the overview visible.
+      } finally {
+        setEventsLoading(false);
+      }
       if (quiet) toast("数据已刷新", "success");
     } catch (cause) {
       setError(errorMessage(cause));
@@ -169,7 +179,11 @@ export function OverviewPage() {
           <Link className="text-link" to="/events">全部日志 <ArrowUpRight size={14} /></Link>
         </div>
         {events.length === 0 ? (
-          <EmptyState title="暂无活动" description="执行站点同步或账号操作后，事件会显示在这里。" icon={<Activity size={21} />} />
+          eventsLoading ? (
+            <p className="panel-loading">正在读取最近活动…</p>
+          ) : (
+            <EmptyState title="暂无活动" description="执行站点同步或账号操作后，事件会显示在这里。" icon={<Activity size={21} />} />
+          )
         ) : (
           <div className="event-list compact-events">
             {events.map((event) => (

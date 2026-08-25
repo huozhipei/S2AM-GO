@@ -30,6 +30,14 @@ type groupRef struct {
 	Priority int   `json:"priority"`
 }
 
+type usageSnapshot struct {
+	Requests      int64 `json:"requests"`
+	InputTokens   int64 `json:"input_tokens"`
+	OutputTokens  int64 `json:"output_tokens"`
+	CacheCreation int64 `json:"cache_creation_tokens"`
+	CacheRead     int64 `json:"cache_read_tokens"`
+}
+
 type state struct {
 	mu                    sync.Mutex
 	accounts              map[int64]*account
@@ -38,6 +46,7 @@ type state struct {
 	probeDelayMS          map[int64]int
 	probeRequests         map[int64]int
 	usageRequests         map[int64]int
+	usageStats            map[int64]usageSnapshot
 	schedulingFailures    map[int64]bool
 	billingRate           map[int64]float64
 	groupRate             float64
@@ -86,6 +95,7 @@ func newState() *state {
 		probeDelayMS:          make(map[int64]int),
 		probeRequests:         make(map[int64]int),
 		usageRequests:         make(map[int64]int),
+		usageStats:            make(map[int64]usageSnapshot),
 		schedulingFailures:    make(map[int64]bool),
 		billingRate:           map[int64]float64{101: 0.75, 102: 1.25},
 		groupRate:             1,
@@ -155,6 +165,8 @@ func (s *state) admin(w http.ResponseWriter, r *http.Request) {
 		s.exportAccountData(w, r)
 	case path == "/system/version" && r.Method == http.MethodGet:
 		write(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]string{"version": "qa-1.0"}})
+	case path == "/usage/stats" && r.Method == http.MethodGet:
+		s.usageStatsResponse(w, r)
 	case strings.HasPrefix(path, "/accounts/"):
 		s.accountRoute(w, r, path)
 	default:
@@ -328,6 +340,7 @@ func (s *state) resetControl(w http.ResponseWriter, r *http.Request) {
 	s.probeDelayMS = fresh.probeDelayMS
 	s.probeRequests = fresh.probeRequests
 	s.usageRequests = fresh.usageRequests
+	s.usageStats = fresh.usageStats
 	s.schedulingFailures = fresh.schedulingFailures
 	s.billingRate = fresh.billingRate
 	s.groupRate = fresh.groupRate
@@ -374,6 +387,7 @@ func (s *state) control(w http.ResponseWriter, r *http.Request) {
 		ExportAvailable       *bool          `json:"export_available"`
 		ExportCredentialsNull *bool          `json:"export_credentials_null"`
 		NewAPIAuthValid       *bool          `json:"newapi_auth_valid"`
+		Usage                 *usageSnapshot `json:"usage"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&update)
 	s.mu.Lock()
@@ -405,7 +419,27 @@ func (s *state) control(w http.ResponseWriter, r *http.Request) {
 	if update.NewAPIAuthValid != nil {
 		s.newAPIAuthValid = *update.NewAPIAuthValid
 	}
+	if update.Usage != nil {
+		s.usageStats[id] = *update.Usage
+	}
 	write(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *state) usageStatsResponse(w http.ResponseWriter, r *http.Request) {
+	accountID, _ := strconv.ParseInt(r.URL.Query().Get("account_id"), 10, 64)
+	if accountID <= 0 || s.accounts[accountID] == nil {
+		write(w, http.StatusNotFound, map[string]any{"code": 404, "message": "account not found"})
+		return
+	}
+	s.usageRequests[accountID]++
+	stats := s.usageStats[accountID]
+	write(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{
+		"total_requests":              stats.Requests,
+		"total_input_tokens":          stats.InputTokens,
+		"total_output_tokens":         stats.OutputTokens,
+		"total_cache_creation_tokens": stats.CacheCreation,
+		"total_cache_read_tokens":     stats.CacheRead,
+	}})
 }
 
 func (s *state) authNewAPI(w http.ResponseWriter, r *http.Request) bool {

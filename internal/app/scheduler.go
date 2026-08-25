@@ -33,6 +33,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		defer s.wg.Done()
 		s.app.runAccountBalanceRefresher(ctx)
 	}()
+	s.cleanup(ctx)
 	ticker := time.NewTicker(time.Second)
 	cleanup := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()
@@ -95,6 +96,21 @@ func (s *Scheduler) claim(ctx context.Context) (scheduledTask, error) {
 
 	err = s.app.db.QueryRow(ctx, `
 		WITH candidate AS (
+		 SELECT id FROM sites WHERE enabled AND cache_rate_priority_enabled AND next_cache_sample_at<=now() AND (cache_sample_lease_until IS NULL OR cache_sample_lease_until<now())
+		 ORDER BY next_cache_sample_at FOR UPDATE SKIP LOCKED LIMIT 1
+		)
+		UPDATE sites s SET cache_sample_lease_until=now()+interval '2 minutes' FROM candidate c WHERE s.id=c.id RETURNING s.id`,
+	).Scan(&task.ID)
+	if err == nil {
+		task.Kind = "cache-sample"
+		return task, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return task, err
+	}
+
+	err = s.app.db.QueryRow(ctx, `
+		WITH candidate AS (
 		 SELECT id FROM sites WHERE enabled AND next_reconcile_at<=now() AND (reconcile_lease_until IS NULL OR reconcile_lease_until<now())
 		 ORDER BY next_reconcile_at FOR UPDATE SKIP LOCKED LIMIT 1
 		)
@@ -132,6 +148,11 @@ func (s *Scheduler) execute(ctx context.Context, task scheduledTask) {
 		if err != nil {
 			_, _ = s.app.db.Exec(ctx, `UPDATE sites SET inventory_lease_until=NULL,next_inventory_at=now()+inventory_interval_seconds*interval '1 second' WHERE id=$1`, task.ID)
 		}
+	case "cache-sample":
+		err = s.app.sampleSiteCacheRates(ctx, task.ID, "")
+		if err != nil {
+			_, _ = s.app.db.Exec(ctx, `UPDATE sites SET cache_sample_lease_until=NULL,next_cache_sample_at=now()+interval '60 seconds' WHERE id=$1`, task.ID)
+		}
 	case "reconcile":
 		_, err = s.app.reconcileSite(ctx, task.ID, "", "")
 		if err != nil {
@@ -165,7 +186,31 @@ func (s *Scheduler) execute(ctx context.Context, task scheduledTask) {
 func (s *Scheduler) cleanup(ctx context.Context) {
 	_, _ = s.app.db.Exec(ctx, `DELETE FROM sessions WHERE expires_at<now()`)
 	_, _ = s.app.db.Exec(ctx, `DELETE FROM probe_attempts WHERE created_at<now()-interval '90 days'`)
+	_, _ = s.app.db.Exec(ctx, `DELETE FROM account_cache_samples WHERE sampled_at<now()-interval '48 hours'`)
 	_, _ = s.app.db.Exec(ctx, `DELETE FROM auth_throttles WHERE updated_at<now()-interval '24 hours'`)
+	s.purgeAuditLogs(ctx)
+}
+
+func (s *Scheduler) purgeAuditLogs(ctx context.Context) {
+	rows, err := s.app.db.Query(ctx, `SELECT owner_id::text, retention_days FROM audit_log_settings`)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.app.logger.Error("audit log retention query failed", slog.Any("error", err))
+		}
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ownerID string
+		var retainDays int
+		if err := rows.Scan(&ownerID, &retainDays); err != nil {
+			s.app.logger.Error("audit log retention scan failed", slog.Any("error", err))
+			return
+		}
+		if _, err := s.app.purgeOwnerAuditLogs(ctx, ownerID, retainDays); err != nil && ctx.Err() == nil {
+			s.app.logger.Warn("audit log purge failed", slog.String("owner_id", ownerID), slog.Any("error", err))
+		}
+	}
 }
 
 func truncateError(err error) string {

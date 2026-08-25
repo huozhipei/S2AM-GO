@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"sort"
@@ -32,6 +33,7 @@ var accountSelect = fmt.Sprintf(`
 	       a.priority_enabled,a.guard_enabled,a.guard_operator,a.guard_priority,a.guard_holding,
 	       a.health_state,a.consecutive_failures,a.consecutive_recovery_successes,a.managed_hold,a.last_probe_at,a.last_probe_latency_ms,a.last_success_at,a.last_failure_at,
 	       a.last_failure_reason,a.last_failure_http_status,a.last_rate_sync_at,a.last_error,
+	       a.cache_rate,a.cache_rate_tokens,a.cache_rate_sampled_at,
 	       COALESCE(uptime.successes,0),COALESCE(uptime.total,0),uptime.window_started_at,uptime.window_ended_at,
 	       COALESCE(uptime.timeline,''),
 	       COALESCE((SELECT jsonb_agg(jsonb_build_object('id',g.id,'remote_id',g.remote_id,'name',g.name,'rate_multiplier',g.rate_multiplier,'priority',m.group_priority) ORDER BY g.name)
@@ -68,6 +70,7 @@ func scanAccount(row rowScanner) (Account, error) {
 		&account.GuardPriority, &account.GuardHolding, &account.HealthState, &account.ConsecutiveFailures, &account.ConsecutiveRecoverySuccesses, &account.ManagedHold,
 		&account.LastProbeAt, &account.LastProbeLatencyMS, &account.LastSuccessAt, &account.LastFailureAt, &account.LastFailureReason,
 		&account.LastFailureHTTPStatus, &account.LastRateSyncAt, &account.LastError,
+		&account.CacheRate, &account.CacheRateTokens, &account.CacheRateSampledAt,
 		&account.UptimeSuccesses, &account.UptimeTotal, &account.UptimeWindowStartedAt, &account.UptimeWindowEndedAt,
 		&account.UptimeTimeline, &groups,
 	)
@@ -1310,6 +1313,7 @@ type reconcileAccount struct {
 	GuardHolding    bool
 	RestorePriority *int
 	Groups          []GroupSummary
+	CacheRate       *float64
 	Desired         int
 	Violation       bool
 }
@@ -1326,11 +1330,20 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 		return ReconcileResult{}, err
 	}
 	var start, step int
-	if err := a.db.QueryRow(ctx, `SELECT priority_start,priority_step FROM sites WHERE id=$1`, siteID).Scan(&start, &step); err != nil {
+	var cacheEnabled bool
+	var rateWeight, cacheWeight float64
+	if err := a.db.QueryRow(ctx, `SELECT priority_start,priority_step,cache_rate_priority_enabled,rate_priority_weight,cache_rate_priority_weight FROM sites WHERE id=$1`, siteID).Scan(&start, &step, &cacheEnabled, &rateWeight, &cacheWeight); err != nil {
 		return ReconcileResult{}, err
 	}
+	if cacheEnabled {
+		if actorID != "" {
+			if sampleErr := a.sampleSiteCacheRates(ctx, siteID, ownerFilter); sampleErr != nil && ctx.Err() == nil {
+				a.logger.Warn("cache rate sample before reconcile failed", slog.String("site_id", siteID), slog.Any("error", sampleErr))
+			}
+		}
+	}
 	rows, err := a.db.Query(ctx, `
-		SELECT a.id,a.remote_id,a.name,a.priority,a.rate_multiplier,a.priority_enabled,a.guard_enabled,a.guard_operator,a.guard_priority,a.guard_holding,a.guard_restore_priority,
+		SELECT a.id,a.remote_id,a.name,a.priority,a.rate_multiplier,a.priority_enabled,a.guard_enabled,a.guard_operator,a.guard_priority,a.guard_holding,a.guard_restore_priority,a.cache_rate,
 		COALESCE((SELECT jsonb_agg(jsonb_build_object('id',g.id,'remote_id',g.remote_id,'name',g.name,'rate_multiplier',g.rate_multiplier,'priority',m.group_priority)) FROM account_group_memberships m JOIN upstream_groups g ON g.id=m.group_id WHERE m.account_id=a.id AND g.deleted_at IS NULL),'[]'::jsonb)
 		FROM upstream_accounts a WHERE a.site_id=$1 AND a.deleted_at IS NULL AND (a.priority_enabled OR a.guard_enabled OR a.guard_holding)`, siteID)
 	if err != nil {
@@ -1340,7 +1353,7 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	for rows.Next() {
 		var account reconcileAccount
 		var groups []byte
-		if err := rows.Scan(&account.ID, &account.RemoteID, &account.Name, &account.Priority, &account.Rate, &account.PriorityEnabled, &account.GuardEnabled, &account.GuardOperator, &account.GuardPriority, &account.GuardHolding, &account.RestorePriority, &groups); err != nil {
+		if err := rows.Scan(&account.ID, &account.RemoteID, &account.Name, &account.Priority, &account.Rate, &account.PriorityEnabled, &account.GuardEnabled, &account.GuardOperator, &account.GuardPriority, &account.GuardHolding, &account.RestorePriority, &account.CacheRate, &groups); err != nil {
 			rows.Close()
 			return ReconcileResult{}, err
 		}
@@ -1350,7 +1363,7 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	}
 	rows.Close()
 
-	buildReconcilePlan(accounts, start, step)
+	buildReconcilePlanWithOptions(accounts, reconcilePlanOptions{Start: start, Step: step, CacheEnabled: cacheEnabled, RateWeight: rateWeight, CacheWeight: cacheWeight})
 
 	client, err := a.sub2Client(site)
 	if err != nil {
@@ -1388,6 +1401,11 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 }
 
 func buildReconcilePlan(accounts []reconcileAccount, start, step int) {
+	buildReconcilePlanWithOptions(accounts, reconcilePlanOptions{Start: start, Step: step})
+}
+
+func buildReconcilePlanWithOptions(accounts []reconcileAccount, options reconcilePlanOptions) {
+	start, step := options.Start, options.Step
 	sortable := make([]*reconcileAccount, 0)
 	for index := range accounts {
 		accounts[index].Desired = accounts[index].Priority
@@ -1396,20 +1414,24 @@ func buildReconcilePlan(accounts []reconcileAccount, start, step int) {
 			sortable = append(sortable, &accounts[index])
 		}
 	}
-	sort.SliceStable(sortable, func(i, j int) bool {
-		if *sortable[i].Rate == *sortable[j].Rate {
-			return sortable[i].RemoteID < sortable[j].RemoteID
+	if options.CacheEnabled && (options.RateWeight > 0 || options.CacheWeight > 0) {
+		assignWeightedPriorities(sortable, start, step, options.RateWeight, options.CacheWeight)
+	} else {
+		sort.SliceStable(sortable, func(i, j int) bool {
+			if *sortable[i].Rate == *sortable[j].Rate {
+				return sortable[i].RemoteID < sortable[j].RemoteID
+			}
+			return *sortable[i].Rate < *sortable[j].Rate
+		})
+		rank := -1
+		var previous float64
+		for index, account := range sortable {
+			if index == 0 || math.Abs(*account.Rate-previous) > 1e-9 {
+				rank++
+				previous = *account.Rate
+			}
+			account.Desired = start + rank*step
 		}
-		return *sortable[i].Rate < *sortable[j].Rate
-	})
-	rank := -1
-	var previous float64
-	for index, account := range sortable {
-		if index == 0 || math.Abs(*account.Rate-previous) > 1e-9 {
-			rank++
-			previous = *account.Rate
-		}
-		account.Desired = start + rank*step
 	}
 
 	for index := range accounts {
