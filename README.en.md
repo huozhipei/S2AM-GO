@@ -186,7 +186,9 @@ For frontend hot reload, run this in another terminal:
 npm --prefix web run dev
 ```
 
-Vite listens on `5173` and proxies `/api`, `/healthz`, and `/readyz` to `127.0.0.1:33777`.
+Vite listens on `5173` and proxies `/api`, `/healthz`, and `/readyz` to `S2AM_LISTEN_ADDR`
+from the root `.env` file or environment (default: `127.0.0.1:33777`). Environment variables
+take precedence; wildcard bind addresses (`:port`, `0.0.0.0:port`, `[::]:port`) use `127.0.0.1`.
 
 ## Build the Linux amd64 release
 

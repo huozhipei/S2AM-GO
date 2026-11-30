@@ -14,7 +14,7 @@ import { Link } from "react-router-dom";
 import { api, errorMessage } from "../api";
 import type { AuditEvent, AuditEventPage, Overview, Site } from "../types";
 import { compactNumber, formatDate } from "../lib";
-import { Badge, EmptyState, ErrorState, IconButton, PageHeader, PageLoader, useToast } from "../components/ui";
+import { InlineAlert, Badge, Button, EmptyState, ErrorState, PageHeader, PageLoader, useToast } from "../components/ui";
 
 interface OverviewData {
   overview: Overview;
@@ -54,6 +54,7 @@ export function OverviewPage() {
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [eventsLoading, setEventsLoading] = useState(true);
+  const [eventsError, setEventsError] = useState("");
   const { toast } = useToast();
 
   const load = useCallback(async (quiet = false) => {
@@ -67,11 +68,12 @@ export function OverviewPage() {
       ]);
       setData((current) => current && quiet ? { ...current, overview, sites } : { overview, events: [], sites });
       setEventsLoading(true);
+      setEventsError("");
       try {
         const eventPage = await api<AuditEventPage>("/events?page=1&page_size=8");
         setData((current) => current ? { ...current, events: eventPage.items } : { overview, events: eventPage.items, sites });
-      } catch {
-        // Recent events are auxiliary; keep the rest of the overview visible.
+      } catch (cause) {
+        setEventsError(errorMessage(cause));
       } finally {
         setEventsLoading(false);
       }
@@ -93,6 +95,7 @@ export function OverviewPage() {
   const healthPercent = healthTotal ? (overview.healthy / healthTotal) * 100 : 0;
   const failingPercent = healthTotal ? (overview.failing / healthTotal) * 100 : 0;
   const connected = sites.filter((site) => site.connection_state === "healthy").length;
+  const automationPercent = overview.accounts ? Math.round((overview.automated / overview.accounts) * 100) : 0;
 
   return (
     <div className="page">
@@ -101,26 +104,29 @@ export function OverviewPage() {
         title="运行总览"
         description="账号探测、倍率同步与优先级编排的实时状态"
         actions={
-          <IconButton label="刷新总览" onClick={() => void load(true)} disabled={refreshing}>
-            <RefreshCw size={17} className={refreshing ? "spin" : undefined} />
-          </IconButton>
+          <Button onClick={() => void load(true)} disabled={refreshing}>
+            <RefreshCw size={15} className={refreshing ? "spin" : undefined} aria-hidden="true" />
+            刷新数据
+          </Button>
         }
       />
 
+      {error ? <InlineAlert message={error} /> : null}
+
       <section className="metric-grid" aria-label="关键指标">
-        <Metric label="站点" value={overview.sites} note={`${connected} 个连接正常`} icon={<Server size={18} />} />
-        <Metric label="账号" value={overview.accounts} note={`${overview.automated} 个已启用自动化`} icon={<Database size={18} />} />
-        <Metric label="运行健康" value={overview.healthy} note={`${overview.failing} 个探测异常`} icon={<CheckCircle2 size={18} />} tone={overview.failing ? "warning" : "success"} />
-        <Metric label="近 24 小时失败" value={overview.recent_failures} note={`${overview.paused} 个已暂停调度`} icon={<ShieldAlert size={18} />} tone={overview.recent_failures ? "danger" : "neutral"} />
+        <Metric label="站点" value={overview.sites} note={`${connected} 个连接正常`} icon={<Server size={17} />} />
+        <Metric label="账号" value={overview.accounts} note={`${overview.automated} 个已启用自动化`} icon={<Database size={17} />} />
+        <Metric label="运行健康" value={overview.healthy} note={`${overview.failing} 个探测异常`} icon={<CheckCircle2 size={17} />} tone={overview.failing ? "warning" : "success"} />
+        <Metric label="近 24 小时失败" value={overview.recent_failures} note={`${overview.paused} 个已暂停调度`} icon={<ShieldAlert size={17} />} tone={overview.recent_failures ? "danger" : "neutral"} />
       </section>
 
       {overview.sites === 0 ? (
-        <section className="overview-onboarding">
+        <section className="panel overview-onboarding">
           <EmptyState
             title="添加第一个 Sub2API 站点"
             description="连接站点后即可同步账号库存并设置自动化策略。"
             action={<Link className="button button-primary button-md" to="/sites">添加站点 <ArrowUpRight size={15} /></Link>}
-            icon={<Server size={21} />}
+            icon={<Server size={22} />}
           />
         </section>
       ) : (
@@ -131,10 +137,10 @@ export function OverviewPage() {
                 <h2>探测状态</h2>
                 <p>启用测活账号的当前状态</p>
               </div>
-              <Link className="text-link" to="/accounts">查看账号 <ArrowUpRight size={14} /></Link>
+              <Link className="text-link" to="/accounts">查看账号 <ArrowUpRight size={13} /></Link>
             </div>
             <div className="health-score">
-              <strong>{healthTotal ? Math.round(healthPercent) : 0}%</strong>
+              <strong>{Math.round(healthPercent)}%</strong>
               <span>健康率</span>
             </div>
             <div className="health-bar" aria-label={`健康 ${overview.healthy}，异常 ${overview.failing}，暂停 ${overview.paused}`}>
@@ -155,15 +161,15 @@ export function OverviewPage() {
                 <h2>自动化覆盖</h2>
                 <p>至少启用一项账号级策略</p>
               </div>
-              <Workflow size={18} />
+              <Workflow size={17} aria-hidden="true" style={{ color: "var(--faint)" }} />
             </div>
             <div className="automation-value">
-              <strong>{overview.accounts ? Math.round((overview.automated / overview.accounts) * 100) : 0}%</strong>
+              <strong>{automationPercent}%</strong>
               <span>{overview.automated} / {overview.accounts} 个账号</span>
             </div>
-            <div className="progress-track"><span style={{ width: `${overview.accounts ? (overview.automated / overview.accounts) * 100 : 0}%` }} /></div>
+            <div className="progress-track"><span style={{ width: `${automationPercent}%` }} /></div>
             <div className="automation-note">
-              <CirclePause size={16} />
+              <CirclePause size={15} aria-hidden="true" />
               <span>四项策略完全独立，可按账号组合启用。</span>
             </div>
           </section>
@@ -176,19 +182,20 @@ export function OverviewPage() {
             <h2>最近活动</h2>
             <p>工作区内最近发生的调度事件</p>
           </div>
-          <Link className="text-link" to="/events">全部日志 <ArrowUpRight size={14} /></Link>
+          <Link className="text-link" to="/events">全部日志 <ArrowUpRight size={13} /></Link>
         </div>
+        {eventsError ? <InlineAlert message={eventsError} action={<Button size="sm" onClick={() => void load(true)} disabled={refreshing}>重试</Button>} /> : null}
         {events.length === 0 ? (
           eventsLoading ? (
-            <p className="panel-loading">正在读取最近活动…</p>
-          ) : (
-            <EmptyState title="暂无活动" description="执行站点同步或账号操作后，事件会显示在这里。" icon={<Activity size={21} />} />
-          )
+            <p className="panel-loading" role="status">正在读取最近活动…</p>
+          ) : !eventsError ? (
+            <EmptyState title="暂无活动" description="执行站点同步或账号操作后，事件会显示在这里。" icon={<Activity size={22} />} />
+          ) : null
         ) : (
-          <div className="event-list compact-events">
+          <div className="event-list">
             {events.map((event) => (
               <div className="event-row" key={event.id}>
-                <span className={`event-indicator ${event.outcome}`} />
+                <span className={`event-indicator ${event.outcome}`} aria-hidden="true" />
                 <div className="event-copy">
                   <strong>{eventActionName(event.action)}</strong>
                   <span>{event.account_name || event.site_name || "工作区"}</span>

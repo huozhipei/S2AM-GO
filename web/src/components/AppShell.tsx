@@ -1,23 +1,28 @@
 import {
   Activity,
+  ArrowUpRight,
   BellRing,
+  ChevronRight,
   Database,
   ExternalLink,
   Github,
   LayoutDashboard,
   Layers3,
   LogOut,
+  Menu,
   Moon,
+  Tag,
   Server,
   Sun,
   UsersRound,
+  X,
 } from "lucide-react";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { Link, NavLink } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Link, NavLink, useLocation } from "react-router-dom";
 import { api } from "../api";
 import type { User, VersionStatus } from "../types";
-import { cx } from "./ui";
+import { cx, IconButton, useOverlayFocus } from "./ui";
 
 interface AppShellProps {
   user: User;
@@ -27,55 +32,64 @@ interface AppShellProps {
   children: ReactNode;
 }
 
-const commonLinks = [
-  { to: "/", label: "总览", icon: LayoutDashboard, end: true },
-  { to: "/sites", label: "站点", icon: Server },
-  { to: "/accounts", label: "账号", icon: Database },
-  { to: "/groups", label: "分组", icon: Layers3 },
-  { to: "/alerts", label: "预警", icon: BellRing },
-  { to: "/events", label: "活动日志", icon: Activity },
-];
-
-type DockItem = `nav:${string}` | "github" | "theme" | "account";
-
-function dockLabelStyle(label: string): CSSProperties {
-  return { "--dock-label-width": `${Array.from(label).length}em` } as CSSProperties;
+interface NavItem {
+  to: string;
+  label: string;
+  description: string;
+  icon: typeof LayoutDashboard;
+  end?: boolean;
 }
 
+const workspaceLinks: NavItem[] = [
+  { to: "/", label: "总览", description: "运行健康与近期活动", icon: LayoutDashboard, end: true },
+  { to: "/sites", label: "站点", description: "Sub2API 实例与同步策略", icon: Server },
+  { to: "/accounts", label: "账号", description: "探测、倍率与优先级", icon: Database },
+  { to: "/groups", label: "分组", description: "分组倍率规则", icon: Layers3 },
+];
+
+const operationLinks: NavItem[] = [
+  { to: "/alerts", label: "余额预警", description: "低余额企业微信通知", icon: BellRing },
+  { to: "/events", label: "活动日志", description: "审计记录与保留策略", icon: Activity },
+];
+
 export function AppShell({ user, dark, onToggleTheme, onLogout, children }: AppShellProps) {
-  const [expandedItem, setExpandedItem] = useState<DockItem | null>(null);
+  const [mobile, setMobile] = useState(() => window.matchMedia("(max-width: 1024px)").matches);
+  const [mobileOpen, setMobileOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [versionStatus, setVersionStatus] = useState<VersionStatus | null>(null);
-  const collapseTimer = useRef<number | null>(null);
-  const links = user.role === "admin"
-    ? [...commonLinks, { to: "/users", label: "用户", icon: UsersRound }]
-    : commonLinks;
-  const roleLabel = user.role === "admin" ? "管理员" : "用户";
-  const githubLabel = versionStatus?.update_available && versionStatus.latest_version
-    ? `发现新版本 ${versionStatus.latest_version}`
-    : "GitHub";
+  const location = useLocation();
+  const sidebarRef = useRef<HTMLElement>(null);
 
-  const clearCollapseTimer = useCallback(() => {
-    if (collapseTimer.current !== null) {
-      window.clearTimeout(collapseTimer.current);
-      collapseTimer.current = null;
-    }
+  const adminLinks: NavItem[] = user.role === "admin"
+    ? [{ to: "/users", label: "用户", description: "成员、角色与访问", icon: UsersRound }]
+    : [];
+  const allLinks = [...workspaceLinks, ...operationLinks, ...adminLinks];
+  const current = allLinks.find((link) => link.to === "/" ? location.pathname === "/" : location.pathname.startsWith(link.to));
+  const roleLabel = user.role === "admin" ? "管理员" : "用户";
+
+  const closeMobileNav = useCallback(() => setMobileOpen(false), []);
+
+  useEffect(() => { closeMobileNav(); }, [location.pathname, closeMobileNav]);
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 1024px)");
+    const onChange = () => {
+      setMobile(media.matches);
+      setMobileOpen(false);
+    };
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
   }, []);
 
-  const expandDockItem = useCallback((item: DockItem) => {
-    clearCollapseTimer();
-    setExpandedItem(item);
-  }, [clearCollapseTimer]);
+  useEffect(() => {
+    if (!mobileOpen) return;
+    setAccountOpen(false);
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = previous; };
+  }, [mobileOpen]);
 
-  const scheduleDockCollapse = useCallback((item: DockItem) => {
-    clearCollapseTimer();
-    collapseTimer.current = window.setTimeout(() => {
-      setExpandedItem((current) => current === item ? null : current);
-      collapseTimer.current = null;
-    }, 90);
-  }, [clearCollapseTimer]);
-
-  useEffect(() => clearCollapseTimer, [clearCollapseTimer]);
+  useOverlayFocus(mobile && mobileOpen, sidebarRef, closeMobileNav);
 
   useEffect(() => {
     let active = true;
@@ -87,111 +101,168 @@ export function AppShell({ user, dark, onToggleTheme, onLogout, children }: AppS
     return () => { active = false; };
   }, []);
 
-  const dockInteractions = (item: DockItem) => ({
-    onPointerEnter: () => expandDockItem(item),
-    onPointerLeave: () => scheduleDockCollapse(item),
-    onFocus: () => expandDockItem(item),
-    onBlur: () => scheduleDockCollapse(item),
-  });
+  const renderLink = ({ to, label, description, icon: Icon, end }: NavItem) => (
+    <li key={to}>
+      <NavLink
+        to={to}
+        end={end}
+        className={({ isActive }) => cx("nav-link", isActive && "nav-link-active")}
+        title={description}
+        onClick={closeMobileNav}
+      >
+        <Icon size={17} strokeWidth={1.9} aria-hidden="true" />
+        <span>{label}</span>
+      </NavLink>
+    </li>
+  );
 
   return (
     <div className="app-shell">
-      <header className="top-nav-shell">
-        <div className="top-nav">
+      <a className="skip-link" href="#main-content">跳到主要内容</a>
+      <aside
+        id="workspace-navigation"
+        ref={sidebarRef}
+        className={cx("sidebar", mobileOpen && "sidebar-open")}
+        aria-label="侧边导航"
+        role={mobile && mobileOpen ? "dialog" : undefined}
+        aria-modal={mobile && mobileOpen ? true : undefined}
+        inert={mobile && !mobileOpen}
+        tabIndex={-1}
+      >
+        <div className="sidebar-head">
           <Brand />
-          <span className="top-nav-divider" aria-hidden="true" />
+          <IconButton label="关闭导航" className="sidebar-close" onClick={closeMobileNav}>
+            <X size={17} />
+          </IconButton>
+        </div>
 
-          <nav className="nav-list" aria-label="主导航">
-            {links.map(({ to, label, icon: Icon, ...link }) => {
-              const item = `nav:${to}` as const;
-              return (
-                <NavLink
-                  to={to}
-                  end={"end" in link ? link.end : false}
-                  className={({ isActive }) => cx("nav-link", isActive && "nav-link-active", expandedItem === item && "dock-item-expanded")}
-                  style={dockLabelStyle(label)}
-                  aria-label={label}
-                  title={label}
-                  key={to}
-                  {...dockInteractions(item)}
-                >
-                  <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
-                  <span className="nav-link-label">{label}</span>
-                </NavLink>
-              );
-            })}
+        <nav className="sidebar-nav" aria-label="主导航">
+          <div className="nav-section">
+            <p className="nav-section-label">工作区</p>
+            <ul className="nav-list">{workspaceLinks.map(renderLink)}</ul>
+          </div>
+          <div className="nav-section">
+            <p className="nav-section-label">运营</p>
+            <ul className="nav-list">{operationLinks.map(renderLink)}</ul>
+          </div>
+          {adminLinks.length > 0 && (
+            <div className="nav-section">
+              <p className="nav-section-label">管理</p>
+              <ul className="nav-list">{adminLinks.map(renderLink)}</ul>
+            </div>
+          )}
+        </nav>
+
+        <div className="sidebar-foot">
+          {versionStatus && (
+            <a
+              className="sidebar-version"
+              href={versionStatus.update_available && versionStatus.release_url
+                ? versionStatus.release_url
+                : `${versionStatus.repository_url}/releases`}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={`提交 ${versionStatus.commit} · 构建时间 ${versionStatus.build_time}`}
+            >
+              <span><small>版本</small><strong>{versionStatus.current_version}</strong></span>
+              {versionStatus.update_available && versionStatus.latest_version
+                ? <span className="sidebar-update">可更新<ArrowUpRight size={12} /></span>
+                : <span className="sidebar-update" style={{ color: "var(--faint)" }}>更新日志</span>}
+            </a>
+          )}
+          <a
+            className="sidebar-link"
+            href="https://github.com/langrenjh-alt/S2AM-GO"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="在 GitHub 查看项目"
+          >
+            <Github size={16} aria-hidden="true" />
+            <span>GitHub 仓库</span>
+            <ExternalLink size={12} style={{ marginLeft: "auto", color: "var(--faint)" }} aria-hidden="true" />
+          </a>
+        </div>
+      </aside>
+
+      {mobileOpen && <div className="scrim" onClick={closeMobileNav} aria-hidden="true" />}
+
+      <div className="main-column" inert={mobile && mobileOpen}>
+        <header className="topbar">
+          <button
+            type="button"
+            className="icon-button topbar-menu"
+            aria-label="打开导航"
+            aria-expanded={mobileOpen}
+            aria-controls="workspace-navigation"
+            onClick={() => setMobileOpen(true)}
+          >
+            <Menu size={18} />
+          </button>
+          <nav className="topbar-crumbs" aria-label="当前位置">
+            <Link to="/">控制台</Link>
+            {current && current.to !== "/" ? (
+              <>
+                <ChevronRight size={13} aria-hidden="true" />
+                <strong>{current.label}</strong>
+              </>
+            ) : (
+              <>
+                <ChevronRight size={13} aria-hidden="true" />
+                <strong>总览</strong>
+              </>
+            )}
           </nav>
 
-          <span className="top-nav-divider" aria-hidden="true" />
-          <div className="top-nav-actions">
+          <div className="topbar-actions">
             <a
-              className={cx("top-nav-action", "top-nav-github", expandedItem === "github" && "dock-item-expanded")}
+              className="icon-button topbar-github"
               href="https://github.com/langrenjh-alt/S2AM-GO"
               target="_blank"
               rel="noopener noreferrer"
-              style={dockLabelStyle("GitHub")}
-              aria-label={githubLabel}
-              title={githubLabel}
-              {...dockInteractions("github")}
+              aria-label={versionStatus?.update_available ? `发现新版本 ${versionStatus.latest_version ?? ""}` : "GitHub 仓库"}
+              title="GitHub 仓库"
             >
-              <span className="top-nav-action-icon">
-                <Github size={17} aria-hidden="true" />
-                {versionStatus?.update_available && <span className="top-nav-update-dot" aria-hidden="true" />}
-              </span>
-              <span className="top-nav-action-label">GitHub</span>
+              <Github size={17} aria-hidden="true" />
+              {versionStatus?.update_available && <span className="topbar-dot" aria-hidden="true" />}
             </a>
-
             <button
-              className={cx("top-nav-action", expandedItem === "theme" && "dock-item-expanded")}
               type="button"
-              style={dockLabelStyle(dark ? "浅色" : "暗色")}
-              aria-label={dark ? "切换至浅色" : "切换至暗色"}
-              title={dark ? "切换至浅色" : "切换至暗色"}
+              className="icon-button"
               onClick={onToggleTheme}
-              {...dockInteractions("theme")}
+              aria-label={dark ? "切换到浅色模式" : "切换到深色模式"}
+              title={dark ? "切换到浅色模式" : "切换到深色模式"}
             >
               {dark ? <Sun size={17} aria-hidden="true" /> : <Moon size={17} aria-hidden="true" />}
-              <span className="top-nav-action-label">{dark ? "浅色" : "暗色"}</span>
             </button>
-
-            <PopoverPrimitive.Root
-              open={accountOpen}
-              onOpenChange={(open) => {
-                setAccountOpen(open);
-                if (open) expandDockItem("account");
-                else scheduleDockCollapse("account");
-              }}
-            >
+            <span className="topbar-divider" aria-hidden="true" />
+            <PopoverPrimitive.Root open={accountOpen} onOpenChange={setAccountOpen}>
               <PopoverPrimitive.Trigger asChild>
-                <button
-                  className={cx("top-nav-account-trigger", (expandedItem === "account" || accountOpen) && "dock-item-expanded")}
-                  type="button"
-                  style={dockLabelStyle("账户")}
-                  aria-label={`账户：${user.email}，${roleLabel}`}
-                  title={`${user.email} · ${roleLabel}`}
-                  {...dockInteractions("account")}
-                >
+                <button className="account-trigger" type="button" aria-label={`账户：${user.email}，${roleLabel}`}>
                   <span className="avatar" aria-hidden="true">{user.email.slice(0, 1).toUpperCase()}</span>
-                  <span className="top-nav-action-label">账户</span>
+                  <span>
+                    <strong title={user.email}>{user.email}</strong>
+                    <small>{roleLabel}</small>
+                  </span>
                 </button>
               </PopoverPrimitive.Trigger>
               <PopoverPrimitive.Portal>
                 <PopoverPrimitive.Content
-                  className="top-nav-account-menu"
+                  className="account-menu"
                   align="end"
-                  sideOffset={10}
+                  sideOffset={8}
                   collisionPadding={12}
                 >
-                  <div className="top-nav-account-profile">
+                  <div className="account-menu-profile">
                     <span className="avatar" aria-hidden="true">{user.email.slice(0, 1).toUpperCase()}</span>
                     <span>
                       <strong title={user.email}>{user.email}</strong>
                       <small>{roleLabel}</small>
                     </span>
                   </div>
+                  <div className="account-menu-sep" />
                   {versionStatus && (
                     <a
-                      className="top-nav-version"
+                      className="account-menu-link"
                       href={versionStatus.update_available && versionStatus.release_url
                         ? versionStatus.release_url
                         : `${versionStatus.repository_url}/releases`}
@@ -199,37 +270,37 @@ export function AppShell({ user, dark, onToggleTheme, onLogout, children }: AppS
                       rel="noopener noreferrer"
                       title={`提交 ${versionStatus.commit} · 构建时间 ${versionStatus.build_time}`}
                     >
-                      <span>S2AM-GO <strong>{versionStatus.current_version}</strong></span>
-                      {versionStatus.update_available && versionStatus.latest_version && (
-                        <span className="top-nav-version-update">
-                          可更新至 {versionStatus.latest_version}
-                          <ExternalLink size={12} aria-hidden="true" />
-                        </span>
-                      )}
+                      <Tag size={15} aria-hidden="true" />
+                      <span>版本 {versionStatus.current_version}</span>
+                      {versionStatus.update_available && versionStatus.latest_version
+                        ? <small style={{ color: "var(--danger)" }}>可更新</small>
+                        : <ExternalLink size={12} style={{ marginLeft: "auto" }} aria-hidden="true" />}
                     </a>
                   )}
-                  <button className="top-nav-logout" type="button" onClick={onLogout}>
-                    <LogOut size={16} aria-hidden="true" />
+                  <button className="account-menu-logout" type="button" onClick={onLogout}>
+                    <LogOut size={15} aria-hidden="true" />
                     <span>退出登录</span>
                   </button>
-                  <PopoverPrimitive.Arrow className="top-nav-account-arrow" width={12} height={6} />
                 </PopoverPrimitive.Content>
               </PopoverPrimitive.Portal>
             </PopoverPrimitive.Root>
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main className="main-content">{children}</main>
+        <main id="main-content" className="main-content" tabIndex={-1}>{children}</main>
+      </div>
     </div>
   );
 }
 
 function Brand() {
   return (
-    <Link className="brand top-nav-brand" to="/" aria-label="S2AM-GO 总览" title="S2AM-GO">
+    <Link className="brand" to="/" aria-label="S2AM-GO 总览" title="S2AM-GO">
       <span className="brand-mark"><span /></span>
-      <span className="brand-name">S2AM<span>-GO</span></span>
+      <span>
+        <span className="brand-name">S2AM<span>-GO</span></span>
+        <span className="brand-sub">Account automation</span>
+      </span>
     </Link>
   );
 }

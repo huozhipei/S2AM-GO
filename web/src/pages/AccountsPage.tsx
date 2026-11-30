@@ -45,11 +45,17 @@ import {
   Field,
   IconButton,
   Input,
+  InlineAlert,
   Modal,
   PageHeader,
   PageLoader,
   SelectMenu,
   Switch,
+  Table,
+  TableHead,
+  TableItem,
+  TableRow,
+  Cell,
   cx,
   useToast,
 } from "../components/ui";
@@ -91,6 +97,13 @@ export function AccountsPage() {
   const [busy, setBusy] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const { toast } = useToast();
+
+  const sortedAccounts = useMemo(() => {
+    if (!accounts) return [];
+    // 系统测活暂停不属于手动关闭，同类账号保留原有顺序。
+    return [...accounts].sort((a, b) =>
+      Number(!a.schedulable && !a.managed_hold) - Number(!b.schedulable && !b.managed_hold));
+  }, [accounts]);
 
   const query = useMemo(() => {
     const params = new URLSearchParams();
@@ -290,9 +303,9 @@ export function AccountsPage() {
         </div>
       ) : null}
 
-      <div className="filter-bar">
+      <div className="toolbar">
         <div className="search-box">
-          <Search size={16} />
+          <Search size={16} aria-hidden="true" />
           <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索账号、平台或远程 ID" aria-label="搜索账号" />
           {search ? <IconButton label="清空搜索" onClick={() => setSearch("")}><X size={15} /></IconButton> : null}
         </div>
@@ -360,7 +373,7 @@ export function AccountsPage() {
         </div>
       ) : null}
 
-      {error ? <div className="inline-alert"><CircleAlert size={16} /><span>{error}</span></div> : null}
+      {error ? <InlineAlert message={error} /> : null}
 
       {accounts.length === 0 ? (
         <section className="panel">
@@ -368,12 +381,12 @@ export function AccountsPage() {
             title={filtersActive ? "没有匹配的账号" : sites.length ? "暂无账号库存" : "请先添加站点"}
             description={filtersActive ? "调整搜索条件或清除筛选后重试。" : sites.length ? "在站点页执行一次库存同步。" : "账号会在站点同步后显示。"}
             action={filtersActive ? <Button onClick={() => { setSearch(""); setSiteID(""); setState("all"); setPlatform(""); setGroupID(""); }}>清除筛选</Button> : undefined}
-            icon={<Database size={21} />}
+            icon={<Database size={22} />}
           />
         </section>
       ) : (
-        <div className="account-table" role="table" aria-label="账号列表">
-          <div className="account-table-head" role="row">
+        <Table className="table-accounts" aria-label="账号列表">
+          <TableHead>
             <span className="account-select-heading">
               <SelectionCheckbox
                 checked={allSelected}
@@ -382,95 +395,129 @@ export function AccountsPage() {
                 onChange={(selected) => setSelectedIDs(selected ? accounts.map((account) => account.id) : [])}
               />
               账号
-            </span><span>探测</span><span>倍率</span><span>缓存率</span><span>余额</span><span>优先级</span><span>自动化</span><span className="sr-only">操作</span>
-          </div>
-          {accounts.map((account) => {
+            </span><span>探测状态</span><span>倍率</span><span>缓存率</span><span>余额</span><span className="cell-priority">优先级</span><span className="cell-automation">自动化</span><span className="sr-only">操作</span>
+          </TableHead>
+          {sortedAccounts.map((account) => {
             const sourceBaseURL = effectiveSourceBaseURL(account);
             const sourceCredentialInvalid = account.source_type === "newapi" && account.source_credential_state === "invalid";
             return (
-            <article className={cx("account-row", selectedIDSet.has(account.id) && "account-row-selected", account.last_failure_reason === "BALANCE" && "account-row-balance", sourceCredentialInvalid && "account-row-source-auth-error")} role="row" key={account.id}>
-              <div className="account-identity" role="cell">
-                <div className="account-name-line">
-                  <SelectionCheckbox
-                    checked={selectedIDSet.has(account.id)}
-                    label={`${selectedIDSet.has(account.id) ? "取消选择" : "选择"}账号 ${account.name}`}
-                    onChange={(selected) => toggleAccountSelection(account.id, selected)}
-                  />
-                  {sourceBaseURL ? (
-                    <a className="account-source-link" href={sourceBaseURL} target="_blank" rel="noopener noreferrer" title={sourceBaseURL}>
-                      <strong title={account.name}>{account.name}</strong>
-                      <ExternalLink size={12} aria-hidden="true" />
-                    </a>
-                  ) : <strong title={account.name}>{account.name}</strong>}
-                  {account.managed_hold
-                    ? <Badge tone="warning">测活暂停</Badge>
-                    : !account.schedulable ? <Badge tone="neutral">手动关闭</Badge> : null}
-                  {sourceCredentialInvalid ? <Badge tone="danger">NewAPI 凭据失效</Badge> : null}
-                </div>
-                <span>{account.site_name} · {account.platform || account.account_type || "未知平台"} · #{account.remote_id}</span>
-                {account.groups.length ? <div className="account-groups">{account.groups.slice(0, 2).map((group) => <Badge key={group.id}>{group.name}</Badge>)}{account.groups.length > 2 ? <Badge>+{account.groups.length - 2}</Badge> : null}</div> : null}
-                <div
-                  className={cx("account-scheduling-control", account.managed_hold && "account-scheduling-managed")}
-                  title={account.managed_hold ? "调度意图为开启，当前因测活失败由系统暂停" : account.schedulable ? "调度已手动开启" : "调度已手动关闭，探测成功不会自动开启"}
-                >
-                  <span><Power size={13} />调度</span>
-                  <Switch
-                    checked={account.schedulable || account.managed_hold}
-                    onChange={(value) => void updateScheduling(account, value)}
-                    label="账号调度"
-                    disabled={busy.startsWith(account.id)}
-                  />
-                </div>
-              </div>
-              <div className="account-health" role="cell">
-                <HealthBadge state={account.health_state} />
-                <AccountUptime account={account} />
-                <small>{account.last_probe_latency_ms != null ? `${account.last_probe_latency_ms} ms` : formatDate(account.last_probe_at)}</small>
-                {account.managed_hold && account.consecutive_recovery_successes > 0 ? <small>连续正常 {account.consecutive_recovery_successes}/{account.recovery_success_threshold} 次</small> : null}
-                {account.consecutive_failures > 0 ? <small className="danger-text">连续失败 {account.consecutive_failures} 次</small> : null}
-                {account.last_failure_reason ? <small className="danger-text">{failureReasonLabel(account.last_failure_reason)}{account.last_failure_http_status ? ` · HTTP ${account.last_failure_http_status}` : ""}</small> : null}
-              </div>
-              <div className="account-rate" role="cell">
-                <strong>{formatRate(account.rate_multiplier)}</strong>
-                <span>{account.source_type === "newapi" ? "NewAPI" : "Sub2API"}{account.source_rate_multiplier != null ? ` · 源 ${formatRate(account.source_rate_multiplier)}` : ""}</span>
-              </div>
-              <div className="account-cache" role="cell" title={account.cache_rate_tokens ? `${account.cache_rate_tokens} tokens` : undefined}>
-                <strong>{account.cache_rate != null ? formatPercent(account.cache_rate * 100) : "暂无"}</strong>
-                <span>{account.cache_rate_sampled_at ? formatDate(account.cache_rate_sampled_at) : "尚未采样"}</span>
-              </div>
-              <AccountBalanceValue balance={balances[account.id]} requestError={balanceError} />
-              <div className="account-priority" role="cell">
-                <strong>{account.priority}</strong>
-                {account.guard_holding ? <Badge tone="warning">保护中</Badge> : <span>{account.priority_enabled ? "自动排序" : "固定"}</span>}
-              </div>
-              <div className="automation-switches" role="cell">
-                <AutomationToggle icon={<HeartPulse size={15} />} label="测活" checked={account.health_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "health_enabled", value)} />
-                <AutomationToggle icon={<RefreshCw size={15} />} label="倍率同步" checked={account.rate_sync_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "rate_sync_enabled", value)} />
-                <AutomationToggle icon={<ArrowDownUp size={15} />} label="全局排序" checked={account.priority_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "priority_enabled", value)} />
-                <AutomationToggle icon={<ShieldCheck size={15} />} label="分组保护" checked={account.guard_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "guard_enabled", value)} />
-              </div>
-              <div className="account-actions" role="cell">
-                <IconButton label="立即测活" onClick={() => void runAccountAction(account, "probe")} disabled={Boolean(busy)}>
-                  <Play size={16} className={busy === `${account.id}:probe` ? "spin" : undefined} />
-                </IconButton>
-                <IconButton label="立即同步倍率" onClick={() => void runAccountAction(account, "rate-sync")} disabled={Boolean(busy)}>
-                  <Gauge size={16} className={busy === `${account.id}:rate-sync` ? "spin" : undefined} />
-                </IconButton>
-                <IconButton label="采样缓存率" onClick={() => void runAccountAction(account, "cache-sample")} disabled={Boolean(busy)}>
-                  <Percent size={16} className={busy === `${account.id}:cache-sample` ? "spin" : undefined} />
-                </IconButton>
-                <IconButton label="账号设置" onClick={() => setEditing(account)}><Pencil size={16} /></IconButton>
-              </div>
+            <TableItem
+              key={account.id}
+              selected={selectedIDSet.has(account.id)}
+              alert={account.last_failure_reason === "BALANCE" || sourceCredentialInvalid}
+            >
+              <TableRow>
+                <Cell primary>
+                  <div className="account-identity">
+                    <div className="account-name-line">
+                      <SelectionCheckbox
+                        checked={selectedIDSet.has(account.id)}
+                        label={`${selectedIDSet.has(account.id) ? "取消选择" : "选择"}账号 ${account.name}`}
+                        onChange={(selected) => toggleAccountSelection(account.id, selected)}
+                      />
+                      {sourceBaseURL ? (
+                        <a className="account-source-link" href={sourceBaseURL} target="_blank" rel="noopener noreferrer" title={sourceBaseURL}>
+                          <strong title={account.name}>{account.name}</strong>
+                          <ExternalLink size={12} aria-hidden="true" />
+                        </a>
+                      ) : <strong title={account.name}>{account.name}</strong>}
+                    </div>
+                    {account.managed_hold || !account.schedulable || sourceCredentialInvalid ? (
+                      <div className="account-flags">
+                        {account.managed_hold
+                          ? <Badge tone="warning">测活暂停</Badge>
+                          : !account.schedulable ? <Badge tone="neutral">手动关闭</Badge> : null}
+                        {sourceCredentialInvalid ? <Badge tone="danger">NewAPI 凭据失效</Badge> : null}
+                      </div>
+                    ) : null}
+                    <span title={`${account.site_name} · ${account.platform || account.account_type || "未知平台"} · #${account.remote_id}`}>{account.site_name} · {account.platform || account.account_type || "未知平台"} · #{account.remote_id}</span>
+                    {account.groups.length ? <div className="account-groups">{account.groups.slice(0, 2).map((group) => <Badge key={group.id}>{group.name}</Badge>)}{account.groups.length > 2 ? <Badge>+{account.groups.length - 2}</Badge> : null}</div> : null}
+                    <div
+                      className={cx("account-scheduling-control", account.managed_hold && "account-scheduling-managed")}
+                      title={account.managed_hold ? "调度意图为开启，当前因测活失败由系统暂停" : account.schedulable ? "调度已手动开启" : "调度已手动关闭，探测成功不会自动开启"}
+                    >
+                      <span><Power size={13} aria-hidden="true" />调度</span>
+                      <Switch
+                        checked={account.schedulable || account.managed_hold}
+                        onChange={(value) => void updateScheduling(account, value)}
+                        label="账号调度"
+                        disabled={busy.startsWith(account.id)}
+                      />
+                    </div>
+                  </div>
+                </Cell>
+
+                <Cell label="探测">
+                  <div className="account-health">
+                    <HealthBadge state={account.health_state} />
+                    <AccountUptime account={account} />
+                    <small>{account.last_probe_latency_ms != null ? `${account.last_probe_latency_ms} ms` : formatDate(account.last_probe_at)}</small>
+                    {account.managed_hold && account.consecutive_recovery_successes > 0 ? <small>连续正常 {account.consecutive_recovery_successes}/{account.recovery_success_threshold} 次</small> : null}
+                    {account.consecutive_failures > 0 ? <small className="danger-text">连续失败 {account.consecutive_failures} 次</small> : null}
+                    {account.last_failure_reason ? <small className="danger-text">{failureReasonLabel(account.last_failure_reason)}{account.last_failure_http_status ? ` · HTTP ${account.last_failure_http_status}` : ""}</small> : null}
+                  </div>
+                </Cell>
+
+                <Cell label="倍率">
+                  <div className="account-rate">
+                    <strong>{formatRate(account.rate_multiplier)}</strong>
+                    <span title={account.source_rate_multiplier != null ? `源站 ${formatRate(account.source_rate_multiplier)}` : undefined}>{account.source_type === "newapi" ? "NewAPI" : "Sub2API"}{account.source_rate_multiplier != null ? ` · 源 ${formatRate(account.source_rate_multiplier)}` : ""}</span>
+                  </div>
+                </Cell>
+
+                <Cell label="缓存率">
+                  <div className="account-cache" title={account.cache_rate_tokens ? `${account.cache_rate_tokens} tokens` : undefined}>
+                    <strong>{account.cache_rate != null ? formatPercent(account.cache_rate * 100) : "暂无"}</strong>
+                    <span>{account.cache_rate_sampled_at ? formatDate(account.cache_rate_sampled_at) : "尚未采样"}</span>
+                  </div>
+                </Cell>
+
+                <Cell label="余额"><AccountBalanceValue balance={balances[account.id]} requestError={balanceError} /></Cell>
+
+                <Cell label="优先级" className="account-priority cell-priority">
+                  <strong>{account.priority}</strong>
+                  {account.guard_holding ? <Badge tone="warning">保护中</Badge> : <span>{account.priority_enabled ? "自动排序" : "固定"}</span>}
+                </Cell>
+
+                <Cell label="自动化">
+                  <div className="automation-switches">
+                    <AutomationToggle icon={<HeartPulse size={15} />} label="测活" checked={account.health_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "health_enabled", value)} />
+                    <AutomationToggle icon={<RefreshCw size={15} />} label="倍率同步" checked={account.rate_sync_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "rate_sync_enabled", value)} />
+                    <AutomationToggle icon={<ArrowDownUp size={15} />} label="全局排序" checked={account.priority_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "priority_enabled", value)} />
+                    <AutomationToggle icon={<ShieldCheck size={15} />} label="分组保护" checked={account.guard_enabled} disabled={busy.startsWith(account.id)} onChange={(value) => void quickToggle(account, "guard_enabled", value)} />
+                  </div>
+                </Cell>
+
+                <Cell actions label="操作">
+                  <div className="account-actions">
+                    <IconButton label="立即测活" onClick={() => void runAccountAction(account, "probe")} disabled={Boolean(busy)}>
+                      <Play size={16} className={busy === `${account.id}:probe` ? "spin" : undefined} />
+                    </IconButton>
+                    <IconButton label="立即同步倍率" onClick={() => void runAccountAction(account, "rate-sync")} disabled={Boolean(busy)}>
+                      <Gauge size={16} className={busy === `${account.id}:rate-sync` ? "spin" : undefined} />
+                    </IconButton>
+                    <IconButton label="采样缓存率" onClick={() => void runAccountAction(account, "cache-sample")} disabled={Boolean(busy)}>
+                      <Percent size={16} className={busy === `${account.id}:cache-sample` ? "spin" : undefined} />
+                    </IconButton>
+                    <IconButton label="账号设置" onClick={() => setEditing(account)}><Pencil size={16} /></IconButton>
+                  </div>
+                </Cell>
+              </TableRow>
               {sourceCredentialInvalid ? (
-                <div className="account-error account-source-auth-error">
-                  <ShieldAlert size={14} />
+                <div className="account-error account-source-auth-error" role="alert">
+                  <ShieldAlert size={14} aria-hidden="true" />
                   <span title={account.last_error}>NewAPI Session 或 Token 已过期或无效，请更新源站凭据</span>
                 </div>
-              ) : account.last_error ? <div className="account-error"><CircleAlert size={14} /><span title={account.last_error}>{account.last_error}</span></div> : null}
-            </article>
+              ) : account.last_error ? (
+                <div className="account-error" role="alert">
+                  <CircleAlert size={14} aria-hidden="true" />
+                  <span title={account.last_error}>{account.last_error}</span>
+                </div>
+              ) : null}
+            </TableItem>
             );
           })}
-        </div>
+        </Table>
       )}
 
       <AccountSettingsModal
@@ -715,8 +762,8 @@ function BulkAccountSettingsModal({ accounts, open, onClose, onSaved }: {
           <div className="form-grid two">
             <Field label="触发条件">
               <div className="segmented" role="group" aria-label="分组倍率保护触发条件">
-                <button type="button" className={values.guard_operator === "gt" ? "active" : ""} onClick={() => update("guard_operator", "gt")}>账号倍率 &gt; 分组倍率</button>
-                <button type="button" className={values.guard_operator === "gte" ? "active" : ""} onClick={() => update("guard_operator", "gte")}>账号倍率 ≥ 分组倍率</button>
+                <button type="button" className={values.guard_operator === "gt" ? "active" : ""} aria-pressed={values.guard_operator === "gt"} onClick={() => update("guard_operator", "gt")}>账号倍率 &gt; 分组倍率</button>
+                <button type="button" className={values.guard_operator === "gte" ? "active" : ""} aria-pressed={values.guard_operator === "gte"} onClick={() => update("guard_operator", "gte")}>账号倍率 ≥ 分组倍率</button>
               </div>
             </Field>
             <Field label="保护优先级" hint="0 至 1000000"><NumberInput value={values.guard_priority} min={0} max={1_000_000} onChange={(value) => update("guard_priority", value)} /></Field>
@@ -754,12 +801,12 @@ function BulkAutomationSection({ icon, title, meta, applied, onApply, children }
 
 function AccountBalanceValue({ balance, requestError }: { balance?: AccountBalance; requestError: string }) {
   if (!balance) {
-    return <div className="account-balance account-balance-state" role="cell" title={requestError}><span>{requestError ? "读取失败" : "暂无快照"}</span></div>;
+    return <div className="account-balance account-balance-state" title={requestError}><span>{requestError ? "读取失败" : "暂无快照"}</span></div>;
   }
   const title = [balance.provider, balance.plan_name, balance.endpoint, balance.message, balance.checked_at ? formatDate(balance.checked_at) : ""].filter(Boolean).join(" · ");
   if (balance.status !== "ok") {
     const labels = { pending: "待刷新", unsupported: "不支持", invalid: "凭据无效", error: "查询失败" } as const;
-    return <div className="account-balance account-balance-state" role="cell" title={title}><span>{labels[balance.status]}</span></div>;
+    return <div className="account-balance account-balance-state" title={title}><span>{labels[balance.status]}</span></div>;
   }
   const unit = balance.unit || "USD";
   const details = [
@@ -768,7 +815,7 @@ function AccountBalanceValue({ balance, requestError }: { balance?: AccountBalan
     balance.total != null ? `总 ${formatBalanceNumber(balance.total)}` : "",
   ].filter(Boolean).join(" · ");
   return (
-    <div className="account-balance" role="cell" title={title}>
+    <div className="account-balance" title={title}>
       <strong>{formatBalanceNumber(balance.remaining)} <small>{unit}</small></strong>
       <span><WalletCards size={12} aria-hidden="true" />{details || (balance.provider === "newapi" ? "NewAPI" : "Usage")}</span>
     </div>
@@ -1018,8 +1065,8 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
             <div className="form-grid two">
               <Field label="倍率源类型">
                 <div className="segmented" role="group" aria-label="倍率源类型">
-                  <button type="button" className={values.source_type === "sub2api" ? "active" : ""} onClick={() => selectSourceType("sub2api")}>Sub2API</button>
-                  <button type="button" className={values.source_type === "newapi" ? "active" : ""} onClick={() => selectSourceType("newapi")}>NewAPI</button>
+                  <button type="button" className={values.source_type === "sub2api" ? "active" : ""} aria-pressed={values.source_type === "sub2api"} onClick={() => selectSourceType("sub2api")}>Sub2API</button>
+                  <button type="button" className={values.source_type === "newapi" ? "active" : ""} aria-pressed={values.source_type === "newapi"} onClick={() => selectSourceType("newapi")}>NewAPI</button>
                 </div>
               </Field>
               <Field label="同步间隔" hint="30 秒至 7 天"><NumberInput value={values.rate_sync_interval_seconds} min={30} max={604800} onChange={(value) => update("rate_sync_interval_seconds", value)} /></Field>
@@ -1091,8 +1138,8 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
             <div className="form-grid two">
               <Field label="触发条件">
                 <div className="segmented" role="group" aria-label="分组倍率保护触发条件">
-                  <button type="button" className={values.guard_operator === "gt" ? "active" : ""} onClick={() => update("guard_operator", "gt")}>账号倍率 &gt; 分组倍率</button>
-                  <button type="button" className={values.guard_operator === "gte" ? "active" : ""} onClick={() => update("guard_operator", "gte")}>账号倍率 ≥ 分组倍率</button>
+                  <button type="button" className={values.guard_operator === "gt" ? "active" : ""} aria-pressed={values.guard_operator === "gt"} onClick={() => update("guard_operator", "gt")}>账号倍率 &gt; 分组倍率</button>
+                  <button type="button" className={values.guard_operator === "gte" ? "active" : ""} aria-pressed={values.guard_operator === "gte"} onClick={() => update("guard_operator", "gte")}>账号倍率 ≥ 分组倍率</button>
                 </div>
               </Field>
               <Field label="保护优先级" hint="0 至 1000000"><NumberInput value={values.guard_priority} min={0} max={1_000_000} onChange={(value) => update("guard_priority", value)} /></Field>

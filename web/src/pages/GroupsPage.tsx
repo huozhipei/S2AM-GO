@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api, errorMessage, json } from "../api";
-import { Badge, Button, EmptyState, ErrorState, Field, IconButton, Input, Modal, PageHeader, PageLoader, SelectMenu, Switch, cx, useToast } from "../components/ui";
+import { InlineAlert, Badge, Button, Cell, EmptyState, ErrorState, Field, IconButton, Input, Modal, PageHeader, PageLoader, SelectMenu, Switch, Table, TableHead, TableItem, TableRow, cx, useToast } from "../components/ui";
 import { formatDate, formatRate } from "../lib";
 import type { Account, GroupRateMode, ManagedGroup, Site } from "../types";
 
@@ -92,12 +92,12 @@ export function GroupsPage() {
         eyebrow="Rates"
         title="分组"
         description="管理 Sub2API 分组倍率与绑定来源"
-        actions={<IconButton label="刷新分组" onClick={() => void load(true)} disabled={refreshing}><RefreshCw size={17} className={refreshing ? "spin" : undefined} /></IconButton>}
+        actions={<Button onClick={() => void load(true)} disabled={refreshing}><RefreshCw size={15} className={refreshing ? "spin" : undefined} aria-hidden="true" />刷新分组</Button>}
       />
 
-      <div className="filter-bar">
+      <div className="toolbar">
         <div className="search-box">
-          <Search size={16} />
+          <Search size={16} aria-hidden="true" />
           <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索分组、平台或远程 ID" aria-label="搜索分组" />
           {search ? <IconButton label="清空搜索" onClick={() => setSearch("")}><X size={15} /></IconButton> : null}
         </div>
@@ -112,46 +112,65 @@ export function GroupsPage() {
         <span className="result-count">{visible.length} 个分组</span>
       </div>
 
-      {error ? <div className="inline-alert"><CircleAlert size={16} /><span>{error}</span></div> : null}
+      {error ? <InlineAlert message={error} /> : null}
 
       {visible.length === 0 ? (
-        <section className="panel"><EmptyState title="暂无匹配分组" description={groups.length ? "调整筛选条件后重试。" : "在站点页同步库存后显示分组。"} icon={<Layers3 size={21} />} /></section>
+        <section className="panel"><EmptyState title="暂无匹配分组" description={groups.length ? "调整筛选条件后重试。" : "在站点页同步库存后显示分组。"} icon={<Layers3 size={22} />} /></section>
       ) : (
-        <div className="groups-table" role="table" aria-label="分组倍率列表">
-          <div className="groups-head" role="row"><span>分组</span><span>当前倍率</span><span>绑定来源</span><span>规则</span><span>最近应用</span><span className="sr-only">操作</span></div>
+        <Table className="table-groups" aria-label="分组倍率列表">
+          <TableHead><span>分组</span><span>当前倍率</span><span>绑定来源</span><span>规则</span><span className="cell-applied">最近应用</span><span className="sr-only">操作</span></TableHead>
           {visible.map((group) => (
-            <article className="group-row" role="row" key={group.id}>
-              <div className="group-identity" role="cell">
-                <div><strong title={group.name}>{group.name}</strong>{group.platform ? <Badge>{group.platform}</Badge> : null}</div>
-                <span>{group.site_name} · #{group.remote_id} · {group.member_count} 个账号</span>
-              </div>
-              <div className="group-rate" role="cell"><strong>{formatRate(group.rate_multiplier)}</strong><span>{group.status || "状态未知"}</span></div>
-              <div className="group-bindings" role="cell">
-                {group.bindings.length ? group.bindings.slice(0, 2).map((binding) => (
-                  <Badge tone={binding.available && binding.rate_multiplier != null ? "info" : "warning"} key={binding.id} title={`${binding.site_name} · ${binding.account_name}`}>
-                    {binding.account_name} · {formatRate(binding.rate_multiplier)}
-                  </Badge>
-                )) : <span>未绑定</span>}
-                {group.bindings.length > 2 ? <Badge>+{group.bindings.length - 2}</Badge> : null}
-              </div>
-              <div className="group-rule" role="cell">
-                <Badge tone={group.rule.enabled ? "success" : "neutral"}>{group.rule.enabled ? "已启用" : "已停用"}</Badge>
-                <span>{ruleSummary(group)}</span>
-              </div>
-              <div className="group-applied" role="cell">
-                <span>{formatDate(group.rule.last_applied_at)}</span>
-                {group.rule.last_calculated_rate != null ? <strong>{formatRate(group.rule.last_calculated_rate)}</strong> : null}
-              </div>
-              <div className="group-actions" role="cell">
-                <IconButton label="立即应用倍率规则" onClick={() => void applyRule(group)} disabled={Boolean(busy) || !group.rule.enabled || !group.bindings.length}>
-                  <Play size={16} className={busy === group.id ? "spin" : undefined} />
-                </IconButton>
-                <IconButton label="编辑分组倍率规则" onClick={() => setEditing(group)}><Pencil size={16} /></IconButton>
-              </div>
-              {group.rule.last_error ? <div className="group-error"><CircleAlert size={14} /><span title={group.rule.last_error}>{group.rule.last_error}</span></div> : null}
-            </article>
+            <TableItem key={group.id}>
+              <TableRow>
+                <Cell primary>
+                  <div className="group-identity">
+                    <div><strong title={group.name}>{group.name}</strong>{group.platform ? <Badge>{group.platform}</Badge> : null}</div>
+                    <span>{group.site_name} · #{group.remote_id} · {group.member_count} 个账号</span>
+                  </div>
+                </Cell>
+                <Cell label="当前倍率">
+                  <div className="group-rate"><strong>{formatRate(group.rate_multiplier)}</strong><span>{group.status || "状态未知"}</span></div>
+                </Cell>
+                <Cell label="绑定来源" wide>
+                  <div className="group-bindings">
+                    {group.bindings.length ? group.bindings.slice(0, 2).map((binding) => (
+                      <Badge tone={binding.available && binding.rate_multiplier != null ? "info" : "warning"} key={binding.id} title={`${binding.site_name} · ${binding.account_name}`}>
+                        {binding.account_name} · {formatRate(binding.rate_multiplier)}
+                      </Badge>
+                    )) : <span>未绑定</span>}
+                    {group.bindings.length > 2 ? <Badge>+{group.bindings.length - 2}</Badge> : null}
+                  </div>
+                </Cell>
+                <Cell label="规则">
+                  <div className="group-rule">
+                    <Badge tone={group.rule.enabled ? "success" : "neutral"}>{group.rule.enabled ? "已启用" : "已停用"}</Badge>
+                    <span>{ruleSummary(group)}</span>
+                  </div>
+                </Cell>
+                <Cell label="最近应用" className="cell-applied">
+                  <div className="group-applied">
+                    <span>{formatDate(group.rule.last_applied_at)}</span>
+                    {group.rule.last_calculated_rate != null ? <strong>{formatRate(group.rule.last_calculated_rate)}</strong> : null}
+                  </div>
+                </Cell>
+                <Cell actions>
+                  <div className="group-actions">
+                    <IconButton label="立即应用倍率规则" onClick={() => void applyRule(group)} disabled={Boolean(busy) || !group.rule.enabled || !group.bindings.length}>
+                      <Play size={16} className={busy === group.id ? "spin" : undefined} />
+                    </IconButton>
+                    <IconButton label="编辑分组倍率规则" onClick={() => setEditing(group)}><Pencil size={16} /></IconButton>
+                  </div>
+                </Cell>
+              </TableRow>
+              {group.rule.last_error ? (
+                <div className="group-error" role="alert">
+                  <CircleAlert size={14} aria-hidden="true" />
+                  <span title={group.rule.last_error}>{group.rule.last_error}</span>
+                </div>
+              ) : null}
+            </TableItem>
           ))}
-        </div>
+        </Table>
       )}
 
       <GroupRateEditor

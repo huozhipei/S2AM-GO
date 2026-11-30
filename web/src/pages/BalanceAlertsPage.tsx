@@ -1,7 +1,7 @@
-import { BellRing, CheckCircle2, Clock3, FlaskConical, Save, Trash2, Webhook } from "lucide-react";
+import { BellRing, CheckCircle2, Clock3, FlaskConical, RefreshCw, Save, Trash2, Webhook } from "lucide-react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api, errorMessage, json } from "../api";
-import { Badge, Button, ErrorState, Field, Input, PageHeader, PageLoader, SelectMenu, Switch, useToast } from "../components/ui";
+import { InlineAlert, Badge, Button, ErrorState, Field, Input, PageHeader, PageLoader, SelectMenu, Switch, useToast } from "../components/ui";
 import { formatFullDate, relativeTime } from "../lib";
 import type { BalanceAlertSettings } from "../types";
 
@@ -41,17 +41,21 @@ export function BalanceAlertsPage() {
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [testing, setTesting] = useState(false);
   const { toast } = useToast();
 
   const load = useCallback(async () => {
     setError("");
+    setRefreshing(true);
     try {
       const loaded = await api<BalanceAlertSettings>("/settings/balance-alert");
       setSettings(loaded);
       setEditor(editorFrom(loaded));
     } catch (cause) {
       setError(errorMessage(cause));
+    } finally {
+      setRefreshing(false);
     }
   }, []);
 
@@ -120,11 +124,14 @@ export function BalanceAlertsPage() {
         eyebrow="Notifications"
         title="余额预警"
         description="企业微信低余额通知"
+        actions={<Button onClick={() => void load()} disabled={saving || testing || refreshing}><RefreshCw size={15} className={refreshing ? "spin" : undefined} aria-hidden="true" />重新读取</Button>}
       />
+
+      {error ? <InlineAlert message={error} /> : null}
 
       <section className="panel balance-alert-panel">
         <header className="balance-alert-panel-header">
-          <span className="balance-alert-panel-icon"><BellRing size={18} /></span>
+          <span className="balance-alert-panel-icon"><BellRing size={18} aria-hidden="true" /></span>
           <div>
             <h2>企业微信群机器人</h2>
             <p>当前工作区的全部账号</p>
@@ -166,7 +173,7 @@ export function BalanceAlertsPage() {
             required={!webhookConfigured}
           >
             <div className="balance-alert-webhook-input">
-              <span><Webhook size={15} /></span>
+              <span><Webhook size={15} aria-hidden="true" /></span>
               <Input
                 type="password"
                 value={editor.webhookURL}
@@ -201,16 +208,16 @@ export function BalanceAlertsPage() {
 
         <div className="balance-alert-status">
           <div>
-            <span><CheckCircle2 size={15} />最近成功通知</span>
+            <span><CheckCircle2 size={15} aria-hidden="true" />最近成功通知</span>
             <strong>{formatFullDate(settings.last_notified_at)}</strong>
           </div>
           <div>
-            <span><Clock3 size={15} />冷却状态</span>
+            <span><Clock3 size={15} aria-hidden="true" />冷却状态</span>
             <strong>{cooldownActive ? `结束于 ${formatFullDate(settings.cooldown_until)}` : "可发送"}</strong>
             {cooldownActive ? <small>{relativeTime(settings.cooldown_until)}</small> : null}
           </div>
           <div>
-            <span><Webhook size={15} />Webhook</span>
+            <span><Webhook size={15} aria-hidden="true" />Webhook</span>
             <strong>{settings.webhook_configured ? "已配置" : "未配置"}</strong>
             {settings.last_attempt_at ? <small>最近尝试 {formatFullDate(settings.last_attempt_at)}</small> : null}
           </div>

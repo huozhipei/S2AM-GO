@@ -1,7 +1,7 @@
 import {
   ArrowDownUp,
-  CircleAlert,
   CloudCog,
+  ExternalLink,
   KeyRound,
   Pencil,
   Percent,
@@ -26,6 +26,7 @@ import {
   Field,
   IconButton,
   Input,
+  InlineAlert,
   Modal,
   PageHeader,
   PageLoader,
@@ -206,7 +207,7 @@ export function SitesPage() {
         actions={<Button variant="primary" onClick={() => setEditor({ site: null, values: { ...newSite } })}><Plus size={16} />添加站点</Button>}
       />
 
-      {error ? <div className="inline-alert"><CircleAlert size={16} /><span>{error}</span><Button size="sm" onClick={() => void load()}>重试</Button></div> : null}
+      {error ? <InlineAlert message={error} action={<Button size="sm" onClick={() => void load()}>重试</Button>} /> : null}
 
       {sites.length === 0 ? (
         <section className="panel">
@@ -214,7 +215,7 @@ export function SitesPage() {
             title="还没有站点"
             description="添加 Sub2API 管理地址后即可同步账号与分组。"
             action={<Button variant="primary" onClick={() => setEditor({ site: null, values: { ...newSite } })}><Plus size={16} />添加站点</Button>}
-            icon={<Server size={21} />}
+            icon={<Server size={22} />}
           />
         </section>
       ) : (
@@ -222,44 +223,67 @@ export function SitesPage() {
           {sites.map((site) => {
             const state = connectionState(site.connection_state);
             return (
-              <article className="site-row" key={site.id}>
-                <div className="site-main">
-                  <div className="site-icon"><Server size={19} /></div>
-                  <div className="site-title">
-                    <div><h2>{site.name}</h2><Badge tone={state.tone}>{state.label}</Badge>{!site.enabled ? <Badge>已停用</Badge> : null}</div>
-                    <span title={site.base_url}>{site.base_url}</span>
+              <article className="site-card" key={site.id}>
+                <div className="site-card-head">
+                  <div className="site-main">
+                    <div className="site-icon"><Server size={19} aria-hidden="true" /></div>
+                    <div className="site-title">
+                      <div>
+                        <h2 title={site.name}>{site.name}</h2>
+                        <Badge tone={state.tone}>{state.label}</Badge>
+                        {!site.enabled ? <Badge>已停用</Badge> : null}
+                      </div>
+                      <a href={site.base_url} target="_blank" rel="noopener noreferrer" title={site.base_url}>
+                        <span className="site-url-text">{site.base_url}</span>
+                        <ExternalLink size={11} aria-hidden="true" />
+                      </a>
+                    </div>
+                  </div>
+                  <div className="site-card-tools">
+                    <label className="site-toggle">
+                      <Switch checked={site.enabled} onChange={(enabled) => void toggleSite(site, enabled)} label={`${site.enabled ? "停用" : "启用"}${site.name}`} disabled={busy.startsWith(site.id)} />
+                      <span>{site.enabled ? "自动任务运行中" : "自动任务已停止"}</span>
+                    </label>
+                    <div className="site-actions">
+                      <IconButton label="测试连接" onClick={() => void runAction(site, "test")} disabled={Boolean(busy)}>
+                        <Zap size={16} className={busy === `${site.id}:test` ? "spin" : undefined} />
+                      </IconButton>
+                      <IconButton label="同步库存" onClick={() => void runAction(site, "sync")} disabled={Boolean(busy)}>
+                        <RefreshCw size={16} className={busy === `${site.id}:sync` ? "spin" : undefined} />
+                      </IconButton>
+                      <IconButton label="执行优先级排序" onClick={() => void runAction(site, "reconcile")} disabled={Boolean(busy)}>
+                        <ArrowDownUp size={16} className={busy === `${site.id}:reconcile` ? "spin" : undefined} />
+                      </IconButton>
+                      <IconButton label="采样缓存率" onClick={() => void runAction(site, "cache-sample")} disabled={Boolean(busy)}>
+                        <Percent size={16} className={busy === `${site.id}:cache-sample` ? "spin" : undefined} />
+                      </IconButton>
+                      <IconButton label="编辑站点" onClick={() => setEditor({ site, values: fromSite(site) })}>
+                        <Pencil size={16} />
+                      </IconButton>
+                      <IconButton label="删除站点" danger onClick={() => setDeleting(site)}>
+                        <Trash2 size={16} />
+                      </IconButton>
+                    </div>
                   </div>
                 </div>
-                <div className="site-stats">
-                  <div><strong>{site.account_count}</strong><span>账号</span></div>
-                  <div><strong>{site.enabled_automation_count}</strong><span>自动化</span></div>
-                  <div><strong>{site.version_hint || "-"}</strong><span>版本</span></div>
+
+                <div className="site-metrics">
+                  <div><span>账号</span><strong>{site.account_count}</strong></div>
+                  <div><span>已启用自动化</span><strong>{site.enabled_automation_count}</strong></div>
+                  <div><span>上游版本</span><strong title={site.version_hint || undefined}>{site.version_hint || "-"}</strong></div>
+                  <div><span>库存同步</span><time>{formatDate(site.last_inventory_at)}</time></div>
+                  <div><span>优先级排序</span><time>{formatDate(site.last_reconcile_at)}</time></div>
+                  {site.cache_rate_priority_enabled ? (
+                    <div><span>缓存率采样</span><time>{formatDate(site.last_cache_sample_at)}</time></div>
+                  ) : null}
                 </div>
-                <div className="site-timestamps">
-                  <span>库存同步 <time>{formatDate(site.last_inventory_at)}</time></span>
-                  <span>优先级排序 <time>{formatDate(site.last_reconcile_at)}</time></span>
-                  {site.cache_rate_priority_enabled ? <span>缓存率采样 <time>{formatDate(site.last_cache_sample_at)}</time></span> : null}
-                </div>
-                <div className="site-toggle">
-                  <Switch checked={site.enabled} onChange={(enabled) => void toggleSite(site, enabled)} label={`${site.enabled ? "停用" : "启用"}${site.name}`} disabled={busy.startsWith(site.id)} />
-                </div>
-                <div className="site-actions">
-                  <IconButton label="测试连接" onClick={() => void runAction(site, "test")} disabled={Boolean(busy)}>
-                    <Zap size={16} className={busy === `${site.id}:test` ? "spin" : undefined} />
-                  </IconButton>
-                  <IconButton label="同步库存" onClick={() => void runAction(site, "sync")} disabled={Boolean(busy)}>
-                    <RefreshCw size={16} className={busy === `${site.id}:sync` ? "spin" : undefined} />
-                  </IconButton>
-                  <IconButton label="执行优先级排序" onClick={() => void runAction(site, "reconcile")} disabled={Boolean(busy)}>
-                    <ArrowDownUp size={16} className={busy === `${site.id}:reconcile` ? "spin" : undefined} />
-                  </IconButton>
-                  <IconButton label="采样缓存率" onClick={() => void runAction(site, "cache-sample")} disabled={Boolean(busy)}>
-                    <Percent size={16} className={busy === `${site.id}:cache-sample` ? "spin" : undefined} />
-                  </IconButton>
-                  <IconButton label="编辑站点" onClick={() => setEditor({ site, values: fromSite(site) })}><Pencil size={16} /></IconButton>
-                  <IconButton label="删除站点" danger onClick={() => setDeleting(site)}><Trash2 size={16} /></IconButton>
-                </div>
-                {site.last_error ? <div className="site-error"><Unplug size={14} /><span title={site.last_error}>{site.last_error}</span></div> : null}
+
+                {site.last_error ? (
+                  <div className="site-error" role="alert">
+                    <Unplug size={14} aria-hidden="true" />
+                    <span>{site.last_error}</span>
+                  </div>
+                ) : null}
               </article>
             );
           })}
@@ -292,9 +316,10 @@ export function SitesPage() {
               <Input type="url" value={editor.values.base_url} onChange={(event) => setEditor({ ...editor, values: { ...editor.values, base_url: event.target.value } })} placeholder="https://sub.example.com" />
             </Field>
             <Field label="管理 API Key" hint={editor.site ? "仅在需要轮换密钥时填写" : "密钥将使用主密钥加密后存储"} required={!editor.site}>
-              <div className="input-prefix"><KeyRound size={15} /><Input type="password" value={editor.values.api_key} onChange={(event) => setEditor({ ...editor, values: { ...editor.values, api_key: event.target.value } })} placeholder={editor.site ? "保持不变" : "sk-..."} autoComplete="new-password" /></div>
+              <div className="input-prefix"><KeyRound size={15} aria-hidden="true" /><Input type="password" value={editor.values.api_key} onChange={(event) => setEditor({ ...editor, values: { ...editor.values, api_key: event.target.value } })} placeholder={editor.site ? "保持不变" : "sk-..."} autoComplete="new-password" /></div>
             </Field>
-            <div className="form-divider"><CloudCog size={15} /><span>调度参数</span></div>
+
+            <div className="form-divider"><CloudCog size={15} aria-hidden="true" /><span>调度参数</span></div>
             <div className="form-grid two">
               <Field label="库存同步间隔" hint="30 至 86400 秒">
                 <NumberInput value={editor.values.inventory_interval_seconds} min={30} max={86400} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, inventory_interval_seconds: value } })} />
@@ -309,13 +334,14 @@ export function SitesPage() {
                 <NumberInput value={editor.values.priority_step} min={1} max={100_000} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, priority_step: value } })} />
               </Field>
             </div>
-            <div className="form-divider"><Percent size={15} /><span>缓存率排序</span></div>
+
+            <div className="form-divider"><Percent size={15} aria-hidden="true" /><span>缓存率排序</span></div>
             <div className="setting-inline"><span>按近期缓存率影响优先级</span><Switch checked={editor.values.cache_rate_priority_enabled} onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, cache_rate_priority_enabled: checked } })} label="启用缓存率排序" /></div>
             <Field label="统计窗口" hint="300 至 86400 秒，可直接选择 30 分钟或 1 小时">
               <div className="segmented" role="group" aria-label="缓存率统计窗口">
-                <button type="button" className={editor.values.cache_rate_window_seconds === 1800 ? "active" : ""} onClick={() => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: 1800 } })}>30 分钟</button>
-                <button type="button" className={editor.values.cache_rate_window_seconds === 3600 ? "active" : ""} onClick={() => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: 3600 } })}>1 小时</button>
-                <button type="button" className={editor.values.cache_rate_window_seconds !== 1800 && editor.values.cache_rate_window_seconds !== 3600 ? "active" : ""} onClick={() => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: editor.values.cache_rate_window_seconds === 1800 || editor.values.cache_rate_window_seconds === 3600 ? 7200 : editor.values.cache_rate_window_seconds } })}>自定义</button>
+                <button type="button" className={editor.values.cache_rate_window_seconds === 1800 ? "active" : ""} aria-pressed={editor.values.cache_rate_window_seconds === 1800} onClick={() => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: 1800 } })}>30 分钟</button>
+                <button type="button" className={editor.values.cache_rate_window_seconds === 3600 ? "active" : ""} aria-pressed={editor.values.cache_rate_window_seconds === 3600} onClick={() => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: 3600 } })}>1 小时</button>
+                <button type="button" className={editor.values.cache_rate_window_seconds !== 1800 && editor.values.cache_rate_window_seconds !== 3600 ? "active" : ""} aria-pressed={editor.values.cache_rate_window_seconds !== 1800 && editor.values.cache_rate_window_seconds !== 3600} onClick={() => setEditor({ ...editor, values: { ...editor.values, cache_rate_window_seconds: editor.values.cache_rate_window_seconds === 1800 || editor.values.cache_rate_window_seconds === 3600 ? 7200 : editor.values.cache_rate_window_seconds } })}>自定义</button>
               </div>
             </Field>
             {editor.values.cache_rate_window_seconds !== 1800 && editor.values.cache_rate_window_seconds !== 3600 ? (
@@ -331,7 +357,8 @@ export function SitesPage() {
                 <NumberInput value={editor.values.cache_rate_priority_weight} min={0} max={100} step="any" onChange={(value) => setEditor({ ...editor, values: { ...editor.values, cache_rate_priority_weight: value } })} />
               </Field>
             </div>
-            <div className="form-divider"><SlidersHorizontal size={15} /><span>综合评分（1a）</span></div>
+
+            <div className="form-divider"><SlidersHorizontal size={15} aria-hidden="true" /><span>综合评分（1a）</span></div>
             <div className="setting-inline">
               <span>启用归一化综合评分（参考倍率 + 可信缓存率）</span>
               <Switch checked={editor.values.score_normalization_enabled}
@@ -375,7 +402,8 @@ export function SitesPage() {
                 </div>
               </>
             ) : null}
-            <div className="form-divider"><SlidersHorizontal size={15} /><span>异常占比（1b）</span></div>
+
+            <div className="form-divider"><SlidersHorizontal size={15} aria-hidden="true" /><span>异常占比（1b）</span></div>
             <div className="setting-inline">
               <span>将上游可观测异常占比纳入综合评分（需 Sub2API 监控开启）</span>
               <Switch checked={editor.values.error_dimension_enabled}

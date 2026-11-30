@@ -14,7 +14,7 @@ case "${1:-}" in
       '用法：bash scripts/dev.sh' \
       '加载项目根目录 .env，安装依赖、构建并启动后端和前端热更新。' \
       '日志直接输出到控制台；Ctrl+C 同时停止两个服务。' \
-      '后端使用 33777 端口，前端使用 5173 端口。' \
+      '后端监听地址由 S2AM_LISTEN_ADDR 指定（默认 127.0.0.1:33777），前端使用 5173 端口。' \
       '默认持续等待首次迁移完成；可用 S2AM_DEV_STARTUP_TIMEOUT 设置等待秒数。' \
       '注意：S2AM_AUTO_MIGRATE=true 时，后端启动会修改配置的数据库。'
     exit 0
@@ -35,23 +35,30 @@ set +a
 [[ -n "${S2AM_DATABASE_URL:-}" ]] || fail '请在 .env 中配置 S2AM_DATABASE_URL'
 [[ -n "${S2AM_MASTER_KEY:-}" ]] || fail '请在 .env 中配置 S2AM_MASTER_KEY'
 export S2AM_LISTEN_ADDR="${S2AM_LISTEN_ADDR:-127.0.0.1:33777}"
-case "$S2AM_LISTEN_ADDR" in
-  :33777|127.0.0.1:33777|localhost:33777) ;;
-  *) fail 'Vite 代理指向 127.0.0.1:33777，请将 S2AM_LISTEN_ADDR 设置为 127.0.0.1:33777。' ;;
-esac
+backend_url="$(node --input-type=commonjs <<'JS'
+const address = process.env.S2AM_LISTEN_ADDR.replace(/^(?=:)|^0\.0\.0\.0(?=:)|^\[::\](?=:)/, '127.0.0.1');
+try {
+  console.log(new URL(`http://${address}`).origin);
+} catch {
+  console.error('[dev] 错误：S2AM_LISTEN_ADDR 必须是有效的 host:port 监听地址。');
+  process.exit(1);
+}
+JS
+)"
 
 startup_timeout="${S2AM_DEV_STARTUP_TIMEOUT:-0}"
 [[ "$startup_timeout" =~ ^(0|[1-9][0-9]{0,5})$ ]] || fail 'S2AM_DEV_STARTUP_TIMEOUT 必须是 0～999999 的整数秒数（0 表示不限时）。'
 
 # Fail before building or starting the scheduler; never kill existing services.
-node --input-type=commonjs <<'JS'
+node --input-type=commonjs - "$backend_url" <<'JS'
 const net = require('node:net');
 (async () => {
-  for (const port of [33777, 5173]) {
+  const backend = new URL(process.argv[2]);
+  for (const [host, port] of [[backend.hostname.replace(/^\[|\]$/g, ''), Number(backend.port || 80)], ['127.0.0.1', 5173]]) {
     await new Promise((resolve, reject) => {
       const server = net.createServer();
       server.once('error', () => reject(new Error(`端口 ${port} 不可用，请先停止占用该端口的服务。`)));
-      server.listen(port, '127.0.0.1', () => server.close(resolve));
+      server.listen(port, host, () => server.close(resolve));
     });
   }
 })().catch(error => { console.error(`[dev] ${error.message}`); process.exitCode = 1; });
@@ -115,7 +122,7 @@ startup_started=$SECONDS
 next_progress=10
 while true; do
   check_process "$backend_pid" '后端'
-  if curl --noproxy '*' --fail --silent --output /dev/null --max-time 1 http://127.0.0.1:33777/readyz; then
+  if curl --noproxy '*' --fail --silent --output /dev/null --max-time 1 "${backend_url}/readyz"; then
     break
   fi
   elapsed=$((SECONDS - startup_started))
@@ -134,7 +141,7 @@ log '启动前端热更新…'
 # Run Vite directly so that the tracked PID is the server, not an npm wrapper.
 node web/node_modules/vite/bin/vite.js --config web/vite.config.ts web --host 127.0.0.1 --strictPort --clearScreen false &
 frontend_pid=$!
-log '前端：http://127.0.0.1:5173/ | 后端：http://127.0.0.1:33777/'
+log "前端：http://127.0.0.1:5173/ | 后端：${backend_url}/"
 log '日志实时输出到当前控制台。按 Ctrl+C 停止全部开发服务；Go 代码修改后需重新运行此脚本。'
 while true; do
   check_process "$backend_pid" '后端'

@@ -1,9 +1,9 @@
-import { Activity, ChevronDown, ChevronLeft, ChevronRight, ListFilter, RefreshCw, Rows3, Search } from "lucide-react";
+import { Activity, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ListFilter, RefreshCw, Rows3, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorMessage, json } from "../api";
 import { formatDate, formatFullDate } from "../lib";
 import type { AuditEventPage, AuditLogSettings } from "../types";
-import { Badge, Button, ConfirmDialog, EmptyState, ErrorState, IconButton, Input, PageHeader, PageLoader, SelectMenu, cx, useToast } from "../components/ui";
+import { InlineAlert, Badge, Button, Cell, ConfirmDialog, EmptyState, ErrorState, IconButton, Input, PageHeader, PageLoader, SelectMenu, Table, TableHead, TableItem, TableRow, cx, useToast } from "../components/ui";
 import { eventActionName } from "./OverviewPage";
 
 const retentionPresets = [7, 14, 30];
@@ -98,11 +98,13 @@ export function EventsPage() {
         eyebrow="Audit"
         title="活动日志"
         description="站点、账号自动化与用户管理的审计记录"
-        actions={<IconButton label="刷新日志" onClick={() => void load(true)} disabled={refreshing}><RefreshCw size={17} className={refreshing ? "spin" : undefined} /></IconButton>}
+        actions={<Button onClick={() => void load(true)} disabled={refreshing}><RefreshCw size={15} className={refreshing ? "spin" : undefined} aria-hidden="true" />刷新日志</Button>}
       />
 
-      <div className="filter-bar events-filter">
-        <div className="search-box"><Search size={16} /><Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索当前页的操作或对象" aria-label="搜索当前页活动日志" /></div>
+      {error ? <InlineAlert message={error} /> : null}
+
+      <div className="toolbar">
+        <div className="search-box"><Search size={16} aria-hidden="true" /><Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索当前页的操作或对象" aria-label="搜索当前页活动日志" /></div>
         <SelectMenu
           className="select-control-filter"
           label="当前页执行结果"
@@ -131,9 +133,9 @@ export function EventsPage() {
         <span>日志保留</span>
         <div className="segmented" role="group" aria-label="日志保留天数">
           {retentionPresets.map((days) => (
-            <button type="button" key={days} className={retentionDays === days ? "active" : ""} onClick={() => setRetentionDays(days)}>{days} 天</button>
+            <button type="button" key={days} className={retentionDays === days ? "active" : ""} aria-pressed={retentionDays === days} onClick={() => setRetentionDays(days)}>{days} 天</button>
           ))}
-          <button type="button" className={!retentionPresets.includes(retentionDays) ? "active" : ""} onClick={() => setRetentionDays(retentionPresets.includes(retentionDays) ? 90 : retentionDays)}>自定义</button>
+          <button type="button" className={!retentionPresets.includes(retentionDays) ? "active" : ""} aria-pressed={!retentionPresets.includes(retentionDays)} onClick={() => setRetentionDays(retentionPresets.includes(retentionDays) ? 90 : retentionDays)}>自定义</button>
         </div>
         {!retentionPresets.includes(retentionDays) ? (
           <label className="events-retention-custom">
@@ -150,37 +152,54 @@ export function EventsPage() {
       </div>
 
       {visible.length === 0 ? (
-        <section className="panel"><EmptyState title="暂无匹配活动" description={eventPage.total ? "调整搜索条件后重试。" : "执行操作后，审计记录会显示在这里。"} icon={<Activity size={21} />} /></section>
+        <section className="panel"><EmptyState title="暂无匹配活动" description={eventPage.total ? "调整搜索条件后重试。" : "执行操作后，审计记录会显示在这里。"} icon={<Activity size={22} />} /></section>
       ) : (
-        <div className="events-table">
-          <div className="events-head"><span>操作</span><span>对象</span><span>结果</span><span>时间</span><span /></div>
+        <Table className="table-events" aria-label="活动日志列表">
+          <TableHead><span>操作</span><span>对象</span><span>结果</span><span>时间</span><span className="sr-only">详情</span></TableHead>
           {visible.map((event) => {
             const hasDetail = Object.keys(event.detail ?? {}).length > 0;
             const open = expanded === event.id;
             return (
-              <div className={cx("event-entry", open && "event-entry-open")} key={event.id}>
-                <div className="event-entry-main">
-                  <div className="event-action"><span className={`event-indicator ${event.outcome}`} /><div><strong>{eventActionName(event.action)}</strong><small>{event.action}</small></div></div>
-                  <div className="event-target"><strong>{event.account_name || event.site_name || "工作区"}</strong><span>{event.account_name && event.site_name ? event.site_name : "-"}</span></div>
-                  <div><Badge tone={event.outcome === "success" ? "success" : event.outcome === "failed" ? "danger" : "warning"}>{event.outcome === "success" ? "成功" : event.outcome === "failed" ? "失败" : "跳过"}</Badge></div>
-                  <time>{formatFullDate(event.created_at)}</time>
-                  <IconButton label={open ? "收起详情" : "查看详情"} onClick={() => hasDetail && setExpanded(open ? "" : event.id)} disabled={!hasDetail}>{open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}</IconButton>
-                </div>
-                {open ? <pre className="event-detail">{JSON.stringify(event.detail, null, 2)}</pre> : null}
-              </div>
+              <TableItem className={cx("event-entry", open && "event-entry-open")} key={event.id}>
+                <TableRow>
+                  <Cell primary>
+                    <div className="event-action">
+                      <span className={`event-indicator ${event.outcome}`} aria-hidden="true" />
+                      <div><strong>{eventActionName(event.action)}</strong><small>{event.action}</small></div>
+                    </div>
+                  </Cell>
+                  <Cell label="对象">
+                    <div className="event-target"><strong>{event.account_name || event.site_name || "工作区"}</strong><span>{event.account_name && event.site_name ? event.site_name : "-"}</span></div>
+                  </Cell>
+                  <Cell label="结果">
+                    <Badge tone={event.outcome === "success" ? "success" : event.outcome === "failed" ? "danger" : "warning"}>{event.outcome === "success" ? "成功" : event.outcome === "failed" ? "失败" : "跳过"}</Badge>
+                  </Cell>
+                  <Cell label="时间"><time>{formatFullDate(event.created_at)}</time></Cell>
+                  <Cell actions>
+                    <IconButton label={open ? "收起详情" : "查看详情"} onClick={() => hasDetail && setExpanded(open ? "" : event.id)} aria-expanded={hasDetail ? open : undefined} aria-controls={hasDetail ? `event-detail-${event.id}` : undefined} disabled={!hasDetail}>{open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}</IconButton>
+                  </Cell>
+                </TableRow>
+                {open ? <pre className="event-detail" id={`event-detail-${event.id}`}>{JSON.stringify(event.detail, null, 2)}</pre> : null}
+              </TableItem>
             );
           })}
-        </div>
+        </Table>
       )}
 
       <nav className="pagination-bar" aria-label="活动日志分页">
-        <span>第 {eventPage.page} 页{eventPage.has_next ? "" : eventPage.total_pages ? ` / ${eventPage.total_pages}` : ""}</span>
+        <span>第 {eventPage.page} 页{eventPage.has_next ? "" : eventPage.total_pages ? ` / ${eventPage.total_pages}` : ""} · 共 {eventPage.total} 条</span>
         <div>
+          <IconButton label="第一页" disabled={!eventPage.has_previous || refreshing} onClick={() => setPage(1)}>
+            <ChevronsLeft size={16} />
+          </IconButton>
           <IconButton label="上一页" disabled={!eventPage.has_previous || refreshing} onClick={() => setPage((current) => Math.max(1, current - 1))}>
             <ChevronLeft size={16} />
           </IconButton>
           <IconButton label="下一页" disabled={!eventPage.has_next || refreshing} onClick={() => setPage((current) => current + 1)}>
             <ChevronRight size={16} />
+          </IconButton>
+          <IconButton label="最后一页" disabled={!eventPage.has_next || refreshing || !eventPage.total_pages} onClick={() => setPage(eventPage.total_pages)}>
+            <ChevronsRight size={16} />
           </IconButton>
         </div>
       </nav>

@@ -57,7 +57,7 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     localStorage.setItem("s2am-theme", dark ? "dark" : "light");
-    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#000000" : "#ffffff");
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#0b0d10" : "#f5f6f8");
   }, [dark]);
 
   if (boot.status === "loading") return <BootLoader />;
@@ -112,7 +112,7 @@ function AuthenticatedApp({ user, dark, setDark, onSessionEnded }: { user: User;
 
 function BootLoader() {
   return (
-    <main className="boot-screen">
+    <main className="boot-screen" role="status" aria-label="正在连接服务器">
       <div className="boot-brand"><span className="brand-mark"><span /></span><span className="brand-name">S2AM<span>-GO</span></span></div>
       <LoaderCircle className="spin" size={19} aria-label="正在连接服务器" />
     </main>
@@ -121,7 +121,7 @@ function BootLoader() {
 
 function BootError({ message, retry }: { message: string; retry: () => void }) {
   return (
-    <main className="boot-screen">
+    <main className="boot-screen" role="alert">
       <div className="boot-error-icon"><AlertCircle size={21} /></div>
       <h1>无法打开控制台</h1>
       <p>{message}</p>

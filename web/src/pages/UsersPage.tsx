@@ -1,11 +1,12 @@
-import { KeyRound, Pencil, Plus, Shield, Trash2, UserRound, UsersRound } from "lucide-react";
+import { KeyRound, Pencil, Plus, RefreshCw, Shield, Trash2, UserRound, UsersRound } from "lucide-react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api, errorMessage, json } from "../api";
 import { formatFullDate } from "../lib";
 import type { Role, User } from "../types";
-import {
+import { InlineAlert,
   Badge,
   Button,
+  Cell,
   ConfirmDialog,
   EmptyState,
   ErrorState,
@@ -16,6 +17,10 @@ import {
   PageHeader,
   PageLoader,
   Switch,
+  Table,
+  TableHead,
+  TableItem,
+  TableRow,
   useToast,
 } from "../components/ui";
 
@@ -33,15 +38,19 @@ export function UsersPage({ currentUser }: { currentUser: User }) {
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [deleting, setDeleting] = useState<User | null>(null);
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState("");
   const { toast } = useToast();
 
   const load = useCallback(async () => {
     setError("");
+    setRefreshing(true);
     try {
       setUsers(await api<User[]>("/users"));
     } catch (cause) {
       setError(errorMessage(cause));
+    } finally {
+      setRefreshing(false);
     }
   }, []);
 
@@ -106,31 +115,49 @@ export function UsersPage({ currentUser }: { currentUser: User }) {
         eyebrow="Administration"
         title="用户"
         description="管理独立工作区、角色与访问状态"
-        actions={<Button variant="primary" onClick={() => setEditor({ user: null, email: "", password: "", role: "user", enabled: true })}><Plus size={16} />添加用户</Button>}
+        actions={
+          <>
+            <Button onClick={() => void load()} disabled={refreshing}><RefreshCw size={15} className={refreshing ? "spin" : undefined} aria-hidden="true" />刷新</Button>
+            <Button variant="primary" onClick={() => setEditor({ user: null, email: "", password: "", role: "user", enabled: true })}><Plus size={16} />添加用户</Button>
+          </>
+        }
       />
 
+      {error ? <InlineAlert message={error} /> : null}
+
       {users.length === 0 ? (
-        <section className="panel"><EmptyState title="暂无用户" description="创建用户后即可分配独立的 Sub2API 工作区。" icon={<UsersRound size={21} />} /></section>
+        <section className="panel"><EmptyState title="暂无用户" description="创建用户后即可分配独立的 Sub2API 工作区。" icon={<UsersRound size={22} />} /></section>
       ) : (
-        <div className="users-table">
-          <div className="users-head"><span>用户</span><span>角色</span><span>状态</span><span>最后登录</span><span>创建时间</span><span /></div>
+        <Table className="table-users" aria-label="用户列表">
+          <TableHead><span>用户</span><span>角色</span><span>状态</span><span>最后登录</span><span className="cell-created">创建时间</span><span className="sr-only">操作</span></TableHead>
           {users.map((user) => (
-            <div className="user-row" key={user.id}>
-              <div className="user-identity">
-                <div className="avatar">{user.email.slice(0, 1).toUpperCase()}</div>
-                <div><strong>{user.email}</strong><span>{user.id === currentUser.id ? "当前用户" : user.id.slice(0, 8)}</span></div>
-              </div>
-              <div><Badge tone={user.role === "admin" ? "info" : "neutral"}>{user.role === "admin" ? "管理员" : "用户"}</Badge></div>
-              <div className="user-status"><Switch checked={user.enabled} onChange={(enabled) => void toggleUser(user, enabled)} label={`${user.enabled ? "停用" : "启用"}${user.email}`} disabled={user.id === currentUser.id || busy === user.id} /><span>{user.enabled ? "已启用" : "已停用"}</span></div>
-              <time>{formatFullDate(user.last_login_at)}</time>
-              <time>{formatFullDate(user.created_at)}</time>
-              <div className="user-actions">
-                <IconButton label="编辑用户" onClick={() => setEditor({ user, email: user.email, password: "", role: user.role, enabled: user.enabled })}><Pencil size={16} /></IconButton>
-                <IconButton label="删除用户" danger disabled={user.id === currentUser.id} onClick={() => setDeleting(user)}><Trash2 size={16} /></IconButton>
-              </div>
-            </div>
+            <TableItem key={user.id}>
+              <TableRow>
+                <Cell primary>
+                  <div className="user-identity">
+                    <div className="avatar" aria-hidden="true">{user.email.slice(0, 1).toUpperCase()}</div>
+                    <div><strong title={user.email}>{user.email}</strong><span>{user.id === currentUser.id ? "当前用户" : user.id.slice(0, 8)}</span></div>
+                  </div>
+                </Cell>
+                <Cell label="角色"><Badge tone={user.role === "admin" ? "info" : "neutral"}>{user.role === "admin" ? "管理员" : "用户"}</Badge></Cell>
+                <Cell label="状态">
+                  <div className="user-status">
+                    <Switch checked={user.enabled} onChange={(enabled) => void toggleUser(user, enabled)} label={`${user.enabled ? "停用" : "启用"}${user.email}`} disabled={user.id === currentUser.id || busy === user.id} />
+                    <span>{user.enabled ? "已启用" : "已停用"}</span>
+                  </div>
+                </Cell>
+                <Cell label="最后登录"><time>{formatFullDate(user.last_login_at)}</time></Cell>
+                <Cell label="创建时间" className="cell-created"><time>{formatFullDate(user.created_at)}</time></Cell>
+                <Cell actions>
+                  <div className="user-actions">
+                    <IconButton label="编辑用户" onClick={() => setEditor({ user, email: user.email, password: "", role: user.role, enabled: user.enabled })}><Pencil size={16} /></IconButton>
+                    <IconButton label="删除用户" danger disabled={user.id === currentUser.id} onClick={() => setDeleting(user)}><Trash2 size={16} /></IconButton>
+                  </div>
+                </Cell>
+              </TableRow>
+            </TableItem>
           ))}
-        </div>
+        </Table>
       )}
 
       <Modal
@@ -151,8 +178,8 @@ export function UsersPage({ currentUser }: { currentUser: User }) {
             </Field>
             <Field label="角色">
               <div className="role-options">
-                <button type="button" className={editor.role === "user" ? "active" : ""} disabled={editor.user?.id === currentUser.id} onClick={() => setEditor({ ...editor, role: "user" })}><UserRound size={17} /><span><strong>用户</strong><small>仅访问自己的站点</small></span></button>
-                <button type="button" className={editor.role === "admin" ? "active" : ""} disabled={editor.user?.id === currentUser.id} onClick={() => setEditor({ ...editor, role: "admin" })}><Shield size={17} /><span><strong>管理员</strong><small>可管理用户</small></span></button>
+                <button type="button" className={editor.role === "user" ? "active" : ""} aria-pressed={editor.role === "user"} disabled={editor.user?.id === currentUser.id} onClick={() => setEditor({ ...editor, role: "user" })}><UserRound size={17} /><span><strong>用户</strong><small>仅访问自己的站点</small></span></button>
+                <button type="button" className={editor.role === "admin" ? "active" : ""} aria-pressed={editor.role === "admin"} disabled={editor.user?.id === currentUser.id} onClick={() => setEditor({ ...editor, role: "admin" })}><Shield size={17} /><span><strong>管理员</strong><small>可管理用户</small></span></button>
               </div>
             </Field>
             {editor.user ? <div className="setting-inline"><span>{editor.enabled ? "允许登录" : "禁止登录"}</span><Switch checked={editor.enabled} onChange={(enabled) => setEditor({ ...editor, enabled })} label="允许用户登录" disabled={editor.user.id === currentUser.id} /></div> : null}

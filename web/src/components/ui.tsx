@@ -11,11 +11,15 @@ import {
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import * as SelectPrimitive from "@radix-ui/react-select";
 import {
+  Children,
+  cloneElement,
   createContext,
+  isValidElement,
   type ButtonHTMLAttributes,
   type HTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
@@ -24,6 +28,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 
 export function cx(...values: Array<string | false | null | undefined>): string {
   return values.filter(Boolean).join(" ");
@@ -43,6 +48,7 @@ export function Button({ className, variant = "secondary", size = "md", loading,
       type="button"
       className={cx("button", `button-${variant}`, `button-${size}`, className)}
       disabled={disabled || loading}
+      aria-busy={loading || undefined}
       {...props}
     >
       {loading ? <LoaderCircle className="spin" size={15} aria-hidden="true" /> : null}
@@ -180,7 +186,9 @@ export function Combobox({ value, onChange, options, label, placeholder, maxLeng
               } else if (event.key === "Enter" && open && visible[activeIndex]) {
                 event.preventDefault();
                 choose(visible[activeIndex]);
-              } else if (event.key === "Escape") {
+              } else if (event.key === "Escape" && open) {
+                event.preventDefault();
+                event.stopPropagation();
                 setOpen(false);
               }
             }}
@@ -287,6 +295,54 @@ export function Badge({ tone = "neutral", className, children, ...props }: HTMLA
   );
 }
 
+const focusableSelector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Keep keyboard navigation inside an open overlay and return focus when it closes. */
+export function useOverlayFocus(open: boolean, panelRef: RefObject<HTMLElement | null>, onClose: () => void) {
+  const onCloseRef = useRef(onClose);
+  // Capture before portal children with autoFocus mount and take focus from the trigger.
+  const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
+
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!open || !panel) return;
+    const previous = previouslyFocused;
+    const focusable = () => Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector))
+      .filter((element) => element.getClientRects().length > 0 && !element.matches(":disabled") && !element.closest("[inert]"));
+    if (!panel.contains(document.activeElement)) {
+      (panel.querySelector<HTMLElement>('[aria-current="page"]') ?? panel).focus();
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      // Radix selects and comboboxes handle their own keyboard navigation in a portal.
+      if (event.defaultPrevented || (event.target instanceof Element && event.target.closest("[data-radix-popper-content-wrapper]"))) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+      } else if (event.key === "Tab") {
+        const elements = focusable();
+        const first = elements[0];
+        const last = elements[elements.length - 1];
+        if (!first) {
+          event.preventDefault();
+          panel.focus();
+        } else if (event.shiftKey && (document.activeElement === first || !elements.includes(document.activeElement as HTMLElement))) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (document.activeElement === last || !panel.contains(document.activeElement))) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      if (previous?.isConnected && previous.getClientRects().length > 0 && !previous.closest("[inert]")) previous.focus();
+    };
+  }, [open, panelRef]);
+}
+
 interface ModalProps {
   open: boolean;
   title: string;
@@ -299,43 +355,48 @@ interface ModalProps {
 
 export function Modal({ open, title, description, onClose, children, footer, width = "md" }: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
-  const onCloseRef = useRef(onClose);
-
-  useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
+  const notificationRef = useRef<HTMLDivElement>(null);
+  const setToastContainer = useContext(ToastContext)?.setContainer;
+  const titleID = useId();
+  const descriptionID = useId();
 
   useEffect(() => {
     if (!open) return;
-    const previous = document.activeElement as HTMLElement | null;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onCloseRef.current();
-    };
+    const root = document.getElementById("root");
+    const previouslyInert = root?.inert ?? false;
     document.body.classList.add("modal-open");
-    document.addEventListener("keydown", onKeyDown);
-    window.setTimeout(() => panelRef.current?.focus(), 0);
+    if (root) root.inert = true;
     return () => {
       document.body.classList.remove("modal-open");
-      document.removeEventListener("keydown", onKeyDown);
-      previous?.focus();
+      if (root) root.inert = previouslyInert;
     };
   }, [open]);
 
+  useOverlayFocus(open, panelRef, onClose);
+
+  useEffect(() => {
+    if (!open) return;
+    setToastContainer?.(notificationRef.current);
+    return () => setToastContainer?.(null);
+  }, [open, setToastContainer]);
+
   if (!open) return null;
-  return (
+  return createPortal(
     <div className="modal-layer" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div className={cx("modal", `modal-${width}`)} role="dialog" aria-modal="true" aria-labelledby="modal-title" tabIndex={-1} ref={panelRef}>
+      <div className={cx("modal", `modal-${width}`)} role="dialog" aria-modal="true" aria-labelledby={titleID} aria-describedby={description ? descriptionID : undefined} tabIndex={-1} ref={panelRef}>
         <div className="modal-header">
           <div>
-            <h2 id="modal-title">{title}</h2>
-            {description ? <p>{description}</p> : null}
+            <h2 id={titleID}>{title}</h2>
+            {description ? <p id={descriptionID}>{description}</p> : null}
           </div>
           <IconButton label="关闭" onClick={onClose}><X size={18} /></IconButton>
         </div>
+        <div className="modal-notifications" ref={notificationRef} />
         <div className="modal-content">{children}</div>
         {footer ? <div className="modal-footer">{footer}</div> : null}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -389,7 +450,7 @@ export function EmptyState({ title, description, action, icon }: EmptyStateProps
 
 export function ErrorState({ title = "加载失败", message, retry }: { title?: string; message: string; retry?: () => void }) {
   return (
-    <div className="empty-state error-state">
+    <div className="empty-state error-state" role="alert">
       <div className="empty-icon"><AlertCircle size={21} /></div>
       <h3>{title}</h3>
       <p>{message}</p>
@@ -398,11 +459,23 @@ export function ErrorState({ title = "加载失败", message, retry }: { title?:
   );
 }
 
+export function InlineAlert({ message, action }: { message: string; action?: ReactNode }) {
+  return (
+    <div className="inline-alert" role="alert">
+      <AlertCircle size={16} aria-hidden="true" />
+      <span>{message}</span>
+      {action}
+    </div>
+  );
+}
+
 export function PageLoader() {
   return (
-    <div className="page-loader" aria-label="正在加载">
+    <div className="page-loader" aria-label="正在加载" role="status">
+      <div className="sr-only">正在加载页面数据</div>
       <div className="skeleton skeleton-title" />
       <div className="skeleton-grid">
+        <div className="skeleton skeleton-block" />
         <div className="skeleton skeleton-block" />
         <div className="skeleton skeleton-block" />
         <div className="skeleton skeleton-block" />
@@ -432,13 +505,80 @@ export function PageHeader({ eyebrow, title, description, actions }: PageHeaderP
   );
 }
 
+/** Shared table chrome so every list page keeps the same density and hover feel. */
+export function Table({ className, children, ...props }: HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div className={cx("table", className)} role="table" {...props}>
+      {children}
+    </div>
+  );
+}
+
+export function TableHead({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <div className={cx("table-head", className)} role="row">
+      {Children.map(children, (child) => isValidElement<HTMLAttributes<HTMLElement>>(child)
+        ? cloneElement(child, { role: "columnheader" })
+        : child)}
+    </div>
+  );
+}
+
+export function TableItem({ selected, alert, className, children, ...props }: HTMLAttributes<HTMLDivElement> & { selected?: boolean; alert?: boolean }) {
+  return (
+    <div
+      className={cx("table-item", selected && "table-item-selected", alert && "table-item-alert", className)}
+      role="rowgroup"
+      {...props}
+    >
+      {children}
+    </div>
+  );
+}
+
+export function TableRow({ className, children }: { className?: string; children: ReactNode }) {
+  return <div className={cx("table-row", className)} role="row">{children}</div>;
+}
+
+/** A table cell. `label` is rendered only on narrow screens, where the head disappears. */
+export function Cell({ label, primary, wide, actions, end, className, children }: {
+  label?: string;
+  primary?: boolean;
+  wide?: boolean;
+  actions?: boolean;
+  end?: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={cx(
+        "table-cell",
+        primary && "table-cell-primary",
+        wide && "table-cell-wide",
+        actions && "table-cell-actions",
+        end && "table-cell-end",
+        className,
+      )}
+      role="cell"
+      data-label={label}
+    >
+      {children}
+    </div>
+  );
+}
+
 type ToastTone = "success" | "error" | "info";
 interface ToastItem { id: number; message: string; tone: ToastTone }
-interface ToastContextValue { toast: (message: string, tone?: ToastTone) => void }
+interface ToastContextValue {
+  toast: (message: string, tone?: ToastTone) => void;
+  setContainer: (container: HTMLElement | null) => void;
+}
 const ToastContext = createContext<ToastContextValue | null>(null);
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const [container, setContainer] = useState<HTMLElement | null>(null);
   const idRef = useRef(0);
   const dismiss = useCallback((id: number) => setItems((current) => current.filter((item) => item.id !== id)), []);
   const toast = useCallback((message: string, tone: ToastTone = "info") => {
@@ -446,11 +586,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     setItems((current) => [...current.slice(-3), { id, message, tone }]);
     window.setTimeout(() => dismiss(id), 4200);
   }, [dismiss]);
-  const value = useMemo(() => ({ toast }), [toast]);
+  const value = useMemo(() => ({ toast, setContainer }), [toast]);
   return (
     <ToastContext.Provider value={value}>
       {children}
-      <div className="toast-region" aria-live="polite" aria-atomic="false">
+      {createPortal(<div className="toast-region" aria-live="polite" aria-atomic="false">
         {items.map((item) => (
           <div className={cx("toast", `toast-${item.tone}`)} key={item.id}>
             {item.tone === "success" ? <CheckCircle2 size={17} /> : item.tone === "error" ? <AlertCircle size={17} /> : <span className="toast-dot" />}
@@ -458,7 +598,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <IconButton label="关闭通知" onClick={() => dismiss(item.id)}><X size={15} /></IconButton>
           </div>
         ))}
-      </div>
+      </div>, container ?? document.body)}
     </ToastContext.Provider>
   );
 }
