@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  SlidersHorizontal,
   Trash2,
   Unplug,
   Zap,
@@ -45,6 +46,19 @@ const newSite: SiteInput = {
   cache_rate_window_seconds: 3600,
   rate_priority_weight: 1,
   cache_rate_priority_weight: 1,
+  score_normalization_enabled: false,
+  reference_rate: undefined,
+  score_band_threshold: 0.05,
+  score_debounce_count: 3,
+  score_min_hold_seconds: 600,
+  score_token_threshold: 10000,
+  score_freshness_hours: 24,
+  score_observe_mode: true,
+  error_dimension_enabled: false,
+  error_priority_weight: 0.5,
+  error_window_seconds: 3600,
+  error_page_budget: 20,
+  error_request_threshold: 20,
 };
 
 function fromSite(site: Site): SiteInput {
@@ -61,6 +75,19 @@ function fromSite(site: Site): SiteInput {
     cache_rate_window_seconds: site.cache_rate_window_seconds,
     rate_priority_weight: site.rate_priority_weight,
     cache_rate_priority_weight: site.cache_rate_priority_weight,
+    score_normalization_enabled: site.score_normalization_enabled,
+    reference_rate: site.reference_rate,
+    score_band_threshold: site.score_band_threshold,
+    score_debounce_count: site.score_debounce_count,
+    score_min_hold_seconds: site.score_min_hold_seconds,
+    score_token_threshold: site.score_token_threshold,
+    score_freshness_hours: site.score_freshness_hours,
+    score_observe_mode: site.score_observe_mode,
+    error_dimension_enabled: site.error_dimension_enabled,
+    error_priority_weight: site.error_priority_weight,
+    error_window_seconds: site.error_window_seconds,
+    error_page_budget: site.error_page_budget,
+    error_request_threshold: site.error_request_threshold,
   };
 }
 
@@ -304,6 +331,77 @@ export function SitesPage() {
                 <NumberInput value={editor.values.cache_rate_priority_weight} min={0} max={100} step="any" onChange={(value) => setEditor({ ...editor, values: { ...editor.values, cache_rate_priority_weight: value } })} />
               </Field>
             </div>
+            <div className="form-divider"><SlidersHorizontal size={15} /><span>综合评分（1a）</span></div>
+            <div className="setting-inline">
+              <span>启用归一化综合评分（参考倍率 + 可信缓存率）</span>
+              <Switch checked={editor.values.score_normalization_enabled}
+                onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, score_normalization_enabled: checked } })}
+                label="启用综合评分" />
+            </div>
+            {editor.values.score_normalization_enabled ? (
+              <>
+                <div className="setting-inline">
+                  <span>观察模式（计算并展示建议优先级，不回写 Sub2API）</span>
+                  <Switch checked={editor.values.score_observe_mode}
+                    onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, score_observe_mode: checked } })}
+                    label="观察模式" />
+                </div>
+                <Field label="参考倍率" hint="留空则自动取当前账号池倍率中位数">
+                  <Input type="number" value={editor.values.reference_rate ?? ""} min={0.001} step="any"
+                    placeholder="自动（中位数）"
+                    onChange={(e) => setEditor({ ...editor, values: { ...editor.values, reference_rate: e.target.value === "" ? undefined : Number(e.target.value) } })} />
+                </Field>
+                <div className="form-grid two">
+                  <Field label="合档阈值" hint="评分差在此范围内视为同档，0 到 10">
+                    <NumberInput value={editor.values.score_band_threshold} min={0} max={10} step="any"
+                      onChange={(value) => setEditor({ ...editor, values: { ...editor.values, score_band_threshold: value } })} />
+                  </Field>
+                  <Field label="防抖次数" hint="连续 N 次跨档才生效，1 到 20">
+                    <NumberInput value={editor.values.score_debounce_count} min={1} max={20}
+                      onChange={(value) => setEditor({ ...editor, values: { ...editor.values, score_debounce_count: value } })} />
+                  </Field>
+                  <Field label="最短保持时间" hint="优先级变更后至少保持的秒数">
+                    <NumberInput value={editor.values.score_min_hold_seconds} min={0} max={86400}
+                      onChange={(value) => setEditor({ ...editor, values: { ...editor.values, score_min_hold_seconds: value } })} />
+                  </Field>
+                  <Field label="样本 Token 门槛" hint="达到此 token 量才视为满置信度">
+                    <NumberInput value={editor.values.score_token_threshold} min={0} max={10000000}
+                      onChange={(value) => setEditor({ ...editor, values: { ...editor.values, score_token_threshold: value } })} />
+                  </Field>
+                  <Field label="新鲜度衰减时间" hint="小时，超过此时长缓存置信度衰减为 0">
+                    <NumberInput value={editor.values.score_freshness_hours} min={0} max={720} step="any"
+                      onChange={(value) => setEditor({ ...editor, values: { ...editor.values, score_freshness_hours: value } })} />
+                  </Field>
+                </div>
+              </>
+            ) : null}
+            <div className="form-divider"><SlidersHorizontal size={15} /><span>异常占比（1b）</span></div>
+            <div className="setting-inline">
+              <span>将上游可观测异常占比纳入综合评分（需 Sub2API 监控开启）</span>
+              <Switch checked={editor.values.error_dimension_enabled}
+                onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, error_dimension_enabled: checked } })}
+                label="启用异常维度" />
+            </div>
+            {editor.values.error_dimension_enabled ? (
+              <div className="form-grid two">
+                <Field label="异常权重" hint="0 至 100，越大越偏向低异常率账号">
+                  <NumberInput value={editor.values.error_priority_weight} min={0} max={100} step="any"
+                    onChange={(value) => setEditor({ ...editor, values: { ...editor.values, error_priority_weight: value } })} />
+                </Field>
+                <Field label="统计窗口" hint="300 至 86400 秒">
+                  <NumberInput value={editor.values.error_window_seconds} min={300} max={86400}
+                    onChange={(value) => setEditor({ ...editor, values: { ...editor.values, error_window_seconds: value } })} />
+                </Field>
+                <Field label="页数预算" hint="每轮拉取上限页数，1 到 200">
+                  <NumberInput value={editor.values.error_page_budget} min={1} max={200}
+                    onChange={(value) => setEditor({ ...editor, values: { ...editor.values, error_page_budget: value } })} />
+                </Field>
+                <Field label="请求数门槛" hint="达到此请求数才视为满置信度">
+                  <NumberInput value={editor.values.error_request_threshold} min={1} max={10000}
+                    onChange={(value) => setEditor({ ...editor, values: { ...editor.values, error_request_threshold: value } })} />
+                </Field>
+              </div>
+            ) : null}
           </form>
         ) : null}
       </Modal>

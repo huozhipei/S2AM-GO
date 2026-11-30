@@ -53,7 +53,9 @@ Two source types are supported:
 - `sub2api`: read `effective_rate_multiplier` from the managed account billing probe.
 - `newapi`: read the explicitly selected NewAPI group ratio through authenticated group APIs.
 
-The effective rate written back to Sub2API is:
+Manual and scheduled rate synchronization read the latest Sub2API account settings before writing. When `extra.upstream_billing_rate_sync_enabled` is true, source queries/probes still run, but S2AM-GO skips the account rate update and uses the rate actually stored in Sub2API for local data, sorting, and group rules. The S2AM-GO recharge ratio is not applied in this case. The UI and audit log indicate that writeback was skipped. This applies to both source types.
+
+Otherwise, the effective rate written back to Sub2API is:
 
 ```text
 effective_rate = source_rate / recharge_ratio

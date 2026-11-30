@@ -55,6 +55,7 @@ type Sub2Account struct {
 	Schedulable                              bool               `json:"schedulable"`
 	Priority                                 int                `json:"priority"`
 	RateMultiplier                           *float64           `json:"rate_multiplier"`
+	UpstreamBillingRateSyncEnabled           bool               `json:"-"`
 	UpdatedAt                                *time.Time         `json:"updated_at"`
 	AccountGroups                            []Sub2AccountGroup `json:"account_groups"`
 	SourceCredentialsPresent                 bool               `json:"-"`
@@ -79,8 +80,18 @@ func (a *Sub2Account) UnmarshalJSON(data []byte) error {
 	a.ObservedSourceCredentialFingerprintKnown = false
 	a.ObservedSourceCredentialFingerprint = ""
 	a.SourceTypeHint = ""
+	a.UpstreamBillingRateSyncEnabled = false
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
+	}
+	if len(payload.Extra) > 0 {
+		var extra struct {
+			RateSyncEnabled bool `json:"upstream_billing_rate_sync_enabled"`
+		}
+		if err := json.Unmarshal(payload.Extra, &extra); err != nil {
+			return fmt.Errorf("invalid Sub2API account extra: %w", err)
+		}
+		a.UpstreamBillingRateSyncEnabled = extra.RateSyncEnabled
 	}
 	a.SourceTypeHint = inferSourceTypeHint(a.Platform, a.Type, payload.Credentials, payload.Extra)
 	if payload.Credentials == nil {
@@ -178,6 +189,76 @@ type AccountUsageStats struct {
 	TotalOutputTokens        int64 `json:"total_output_tokens"`
 	TotalCacheCreationTokens int64 `json:"total_cache_creation_tokens"`
 	TotalCacheReadTokens     int64 `json:"total_cache_read_tokens"`
+}
+
+// OpsRequestSummary is a minimal view of one entry from /admin/ops/requests.
+type OpsRequestSummary struct {
+	Kind      string `json:"kind"`       // "success" | "error"
+	RequestID string `json:"request_id"`
+	Phase     string `json:"phase,omitempty"`
+}
+
+// OpsRequestPage is the paged result returned by /admin/ops/requests.
+type OpsRequestPage struct {
+	Items []OpsRequestSummary
+	Total int
+}
+
+// ListAccountOpsRequests fetches one page of ops/requests filtered by account and kind.
+// kind must be "success" or "error". pageSize is capped at 100 by the server.
+func (c *Sub2Client) ListAccountOpsRequests(ctx context.Context, accountID int64, kind string, startTime, endTime time.Time, page, pageSize int) (OpsRequestPage, error) {
+	if accountID <= 0 {
+		return OpsRequestPage{}, errors.New("Sub2API account ID must be positive")
+	}
+	query := url.Values{}
+	query.Set("account_id", strconv.FormatInt(accountID, 10))
+	query.Set("kind", kind)
+	query.Set("start_time", startTime.UTC().Format(time.RFC3339))
+	query.Set("end_time", endTime.UTC().Format(time.RFC3339))
+	query.Set("page", strconv.Itoa(page))
+	query.Set("page_size", strconv.Itoa(pageSize))
+	raw, err := c.request(ctx, http.MethodGet, "/ops/requests?"+query.Encode(), nil, "application/json")
+	if err != nil {
+		return OpsRequestPage{}, err
+	}
+	items, total, err := decodeList[OpsRequestSummary](raw)
+	if err != nil {
+		return OpsRequestPage{}, err
+	}
+	if total == listTotalDirect {
+		total = len(items)
+	}
+	if total < 0 {
+		total = len(items)
+	}
+	return OpsRequestPage{Items: items, Total: total}, nil
+}
+
+// SiteOpsRequestsByAccount fetches paged ops/requests for all accounts in one call
+// (no account_id filter), letting the caller aggregate per-account.
+// This is used for site-wide error rate sampling to avoid N per-account requests.
+func (c *Sub2Client) ListSiteOpsRequests(ctx context.Context, kind string, startTime, endTime time.Time, page, pageSize int) (OpsRequestPage, error) {
+	query := url.Values{}
+	query.Set("kind", kind)
+	query.Set("start_time", startTime.UTC().Format(time.RFC3339))
+	query.Set("end_time", endTime.UTC().Format(time.RFC3339))
+	query.Set("page", strconv.Itoa(page))
+	query.Set("page_size", strconv.Itoa(pageSize))
+	raw, err := c.request(ctx, http.MethodGet, "/ops/requests?"+query.Encode(), nil, "application/json")
+	if err != nil {
+		return OpsRequestPage{}, err
+	}
+	items, total, err := decodeList[OpsRequestSummary](raw)
+	if err != nil {
+		return OpsRequestPage{}, err
+	}
+	if total == listTotalDirect {
+		total = len(items)
+	}
+	if total < 0 {
+		total = len(items)
+	}
+	return OpsRequestPage{Items: items, Total: total}, nil
 }
 
 func NewSub2Client(rawURL, apiKey string, client *http.Client) (*Sub2Client, error) {

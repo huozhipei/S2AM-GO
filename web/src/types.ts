@@ -51,6 +51,21 @@ export interface Site {
   cache_rate_window_seconds: number;
   rate_priority_weight: number;
   cache_rate_priority_weight: number;
+  score_normalization_enabled: boolean;
+  reference_rate?: number;
+  score_band_threshold: number;
+  score_debounce_count: number;
+  score_min_hold_seconds: number;
+  score_token_threshold: number;
+  score_freshness_hours: number;
+  score_observe_mode: boolean;
+  error_dimension_enabled: boolean;
+  error_priority_weight: number;
+  error_window_seconds: number;
+  error_page_budget: number;
+  error_request_threshold: number;
+  error_coverage: string;
+  error_last_sync_at?: string;
   last_inventory_at?: string;
   last_reconcile_at?: string;
   last_cache_sample_at?: string;
@@ -72,6 +87,19 @@ export interface SiteInput {
   cache_rate_window_seconds: number;
   rate_priority_weight: number;
   cache_rate_priority_weight: number;
+  score_normalization_enabled: boolean;
+  reference_rate?: number;
+  score_band_threshold: number;
+  score_debounce_count: number;
+  score_min_hold_seconds: number;
+  score_token_threshold: number;
+  score_freshness_hours: number;
+  score_observe_mode: boolean;
+  error_dimension_enabled: boolean;
+  error_priority_weight: number;
+  error_window_seconds: number;
+  error_page_budget: number;
+  error_request_threshold: number;
 }
 
 export interface GroupSummary {
@@ -214,6 +242,13 @@ export interface Account {
   uptime_window_ended_at?: string;
   uptime_timeline: string;
   groups: GroupSummary[];
+  score_last?: number;
+  score_suggest_priority?: number;
+  score_suggest_reason?: string;
+  score_suggest_at?: string;
+  error_rate?: number;
+  error_rate_requests: number;
+  error_rate_sampled_at?: string;
 }
 
 export interface AccountSettingsInput {

@@ -62,7 +62,7 @@ interface ProbeResponse {
 }
 
 interface RateSyncResponse {
-  result: { source_rate: number; effective_rate: number; endpoint: string };
+  result: { source_rate: number; effective_rate: number; endpoint: string; writeback_skipped: boolean };
   account: Account;
 }
 
@@ -240,7 +240,10 @@ export function AccountsPage() {
         const response = await api<RateSyncResponse>(`/accounts/${account.id}/rate-sync`, { method: "POST" });
         replaceAccount(response.account);
         await loadFilterOptions();
-        toast(`倍率已写回：${formatRate(response.result.effective_rate)}（源站 ${formatRate(response.result.source_rate)}）`, "success");
+        const result = response.result;
+        toast(result.writeback_skipped
+          ? `已开启同步上游声明倍率，已跳过倍率回写；当前倍率 ${formatRate(result.effective_rate)}`
+          : `倍率已写回：${formatRate(result.effective_rate)}（源站 ${formatRate(result.source_rate)}）`, "success");
       } else {
         const response = await api<{ account: Account }>(`/accounts/${account.id}/cache-sample`, { method: "POST" });
         replaceAccount(response.account);

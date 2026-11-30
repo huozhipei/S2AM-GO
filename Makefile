@@ -1,13 +1,17 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help web test build-release clean
+.PHONY: help dev web test build-release clean
 
 help:
 	@printf '%s\n' \
+	  'make dev           Start local backend and frontend with console logs' \
 	  'make web           Install locked dependencies and build the embedded UI' \
 	  'make test          Build the UI and run all Go tests' \
 	  'make build-release Build only the Linux amd64 release and SHA-256 file' \
 	  'make clean         Remove generated release artifacts'
+
+dev:
+	bash ./scripts/dev.sh
 
 web:
 	npm --prefix web ci

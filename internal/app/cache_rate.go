@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"sort"
@@ -29,6 +30,18 @@ type reconcilePlanOptions struct {
 	CacheEnabled bool
 	RateWeight   float64
 	CacheWeight  float64
+	NormEnabled      bool
+	ReferenceRate    *float64
+	BandThreshold    float64
+	DebounceCount    int
+	MinHoldSeconds   int
+	TokenThreshold   int64
+	FreshnessHours   float64
+	ObserveMode      bool
+	ErrorEnabled         bool
+	ErrorWeight          float64
+	ErrorCoverage        string
+	ErrorRequestThreshold int
 }
 
 type cacheSample struct {
@@ -121,6 +134,158 @@ func assignWeightedPriorities(sortable []*reconcileAccount, start, step int, rat
 			previous = item.score
 		}
 		item.account.Desired = start + rank*step
+	}
+}
+
+func medianFloat64(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	n := len(sorted)
+	if n%2 == 1 {
+		return sorted[n/2]
+	}
+	return (sorted[n/2-1] + sorted[n/2]) / 2
+}
+
+func assignNormalizedPriorities(sortable []*reconcileAccount, start, step int, opts reconcilePlanOptions) {
+	if len(sortable) == 0 {
+		return
+	}
+
+	// 1. 参考倍率
+	var refRate float64
+	if opts.ReferenceRate != nil && *opts.ReferenceRate > 0 {
+		refRate = *opts.ReferenceRate
+	} else {
+		rates := make([]float64, 0, len(sortable))
+		for _, a := range sortable {
+			if a.Rate != nil && isFinite(*a.Rate) && *a.Rate > 0 {
+				rates = append(rates, *a.Rate)
+			}
+		}
+		if len(rates) == 0 {
+			// 无法计算参考倍率，回退到原有加权逻辑
+			assignWeightedPriorities(sortable, start, step, opts.RateWeight, opts.CacheWeight)
+			return
+		}
+		refRate = medianFloat64(rates)
+	}
+	if refRate <= 0 {
+		assignWeightedPriorities(sortable, start, step, opts.RateWeight, opts.CacheWeight)
+		return
+	}
+
+	// 2. 同平台缓存率基线（同平台中位数，不足3个扩展到全站点）
+	platformRates := make(map[string][]float64)
+	allRates := make([]float64, 0, len(sortable))
+	for _, a := range sortable {
+		if a.CacheRate != nil && isFinite(*a.CacheRate) && a.CacheRateTokens >= opts.TokenThreshold/4 {
+			platformRates[a.Platform] = append(platformRates[a.Platform], *a.CacheRate)
+			allRates = append(allRates, *a.CacheRate)
+		}
+	}
+	globalBaseline := 0.5
+	if len(allRates) > 0 {
+		globalBaseline = medianFloat64(allRates)
+	}
+	platformBaseline := func(platform string) float64 {
+		rates := platformRates[platform]
+		if len(rates) >= 3 {
+			return medianFloat64(rates)
+		}
+		return globalBaseline
+	}
+
+	// 3. 对每账号计算置信度和有效缓存率，然后得出评分
+	now := time.Now().UTC()
+	type scored struct {
+		account *reconcileAccount
+		score   float64
+	}
+	items := make([]scored, 0, len(sortable))
+	for _, a := range sortable {
+		// token 置信度
+		tokenConf := 0.0
+		if opts.TokenThreshold > 0 {
+			tokenConf = math.Min(float64(a.CacheRateTokens)/float64(opts.TokenThreshold), 1.0)
+		}
+		// 新鲜度置信度
+		freshnessConf := 0.0
+		if a.CacheRateSampledAt != nil && opts.FreshnessHours > 0 {
+			hoursSince := now.Sub(*a.CacheRateSampledAt).Hours()
+			freshnessConf = math.Max(1-hoursSince/opts.FreshnessHours, 0)
+		}
+		confidence := math.Min(tokenConf, freshnessConf)
+
+		baseline := platformBaseline(a.Platform)
+		observedCache := baseline
+		if a.CacheRate != nil && isFinite(*a.CacheRate) {
+			observedCache = clampUnit(*a.CacheRate)
+		}
+		effectiveCache := confidence*observedCache + (1-confidence)*baseline
+
+		normalizedRate := *a.Rate / refRate
+		score := opts.RateWeight*normalizedRate + opts.CacheWeight*(1-effectiveCache)
+
+		// 错误率维度
+		if opts.ErrorEnabled && opts.ErrorCoverage != "unavailable" && opts.ErrorWeight > 0 {
+			// 样本量因子
+			requestConf := 0.0
+			if opts.ErrorRequestThreshold > 0 && a.ErrorRateRequests >= opts.ErrorRequestThreshold {
+				requestConf = 1.0
+			} else if opts.ErrorRequestThreshold > 0 && a.ErrorRateRequests > 0 {
+				requestConf = float64(a.ErrorRateRequests) / float64(opts.ErrorRequestThreshold)
+			}
+			// 新鲜度因子（与缓存率对称）
+			errorFreshnessConf := 0.0
+			if a.ErrorRateSampledAt != nil && opts.FreshnessHours > 0 {
+				hoursSince := now.Sub(*a.ErrorRateSampledAt).Hours()
+				errorFreshnessConf = math.Max(1-hoursSince/opts.FreshnessHours, 0)
+			}
+			errorConf := math.Min(requestConf, errorFreshnessConf)
+			if opts.ErrorCoverage == "partial" {
+				errorConf *= 0.5
+			}
+			errorBaseline := 0.0 // 中性：没有误差就不惩罚
+			observedError := errorBaseline
+			if a.ErrorRate != nil && isFinite(*a.ErrorRate) {
+				observedError = clampUnit(*a.ErrorRate)
+			}
+			effectiveError := errorConf*observedError + (1-errorConf)*errorBaseline
+			score += opts.ErrorWeight * effectiveError
+			a.Score = score
+			a.SuggestReason = fmt.Sprintf("rate=%.4f/ref=%.4f norm=%.4f cache=%.4f(conf=%.2f)", *a.Rate, refRate, normalizedRate, effectiveCache, confidence)
+			a.SuggestReason += fmt.Sprintf(" err=%.4f(conf=%.2f)", effectiveError, errorConf)
+		} else {
+			a.Score = score
+			a.SuggestReason = fmt.Sprintf("rate=%.4f/ref=%.4f norm=%.4f cache=%.4f(conf=%.2f)", *a.Rate, refRate, normalizedRate, effectiveCache, confidence)
+		}
+		items = append(items, scored{account: a, score: score})
+	}
+
+	// 4. 排序
+	sort.SliceStable(items, func(i, j int) bool {
+		diff := items[i].score - items[j].score
+		if math.Abs(diff) <= opts.BandThreshold {
+			return items[i].account.RemoteID < items[j].account.RemoteID
+		}
+		return diff < 0
+	})
+
+	// 5. 分档：score 差超过 BandThreshold 才换档
+	band := 0
+	prevScore := items[0].score
+	for idx, item := range items {
+		if idx > 0 && math.Abs(item.score-prevScore) > opts.BandThreshold {
+			band++
+			prevScore = item.score
+		}
+		item.account.SuggestBand = band
+		item.account.SuggestReason += fmt.Sprintf(" band=%d", band)
+		item.account.Desired = start + band*step
 	}
 }
 

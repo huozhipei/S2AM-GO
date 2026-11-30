@@ -25,8 +25,21 @@ type siteInput struct {
 	ReconcileIntervalSeconds int     `json:"reconcile_interval_seconds"`
 	CacheRatePriorityEnabled bool    `json:"cache_rate_priority_enabled"`
 	CacheRateWindowSeconds   int     `json:"cache_rate_window_seconds"`
-	RatePriorityWeight       float64 `json:"rate_priority_weight"`
-	CacheRatePriorityWeight  float64 `json:"cache_rate_priority_weight"`
+	RatePriorityWeight        float64  `json:"rate_priority_weight"`
+	CacheRatePriorityWeight   float64  `json:"cache_rate_priority_weight"`
+	ScoreNormalizationEnabled bool     `json:"score_normalization_enabled"`
+	ReferenceRate             *float64 `json:"reference_rate,omitempty"`
+	ScoreBandThreshold        float64  `json:"score_band_threshold"`
+	ScoreDebounceCount        int      `json:"score_debounce_count"`
+	ScoreMinHoldSeconds       int      `json:"score_min_hold_seconds"`
+	ScoreTokenThreshold       int64    `json:"score_token_threshold"`
+	ScoreFreshnessHours       float64  `json:"score_freshness_hours"`
+	ScoreObserveMode          bool     `json:"score_observe_mode"`
+	ErrorDimensionEnabled     bool     `json:"error_dimension_enabled"`
+	ErrorPriorityWeight       float64  `json:"error_priority_weight"`
+	ErrorWindowSeconds        int      `json:"error_window_seconds"`
+	ErrorPageBudget           int      `json:"error_page_budget"`
+	ErrorRequestThreshold     int      `json:"error_request_threshold"`
 }
 
 func normalizeSiteInput(input *siteInput, creating bool) error {
@@ -77,6 +90,62 @@ func normalizeSiteInput(input *siteInput, creating bool) error {
 	if !isFinite(input.CacheRatePriorityWeight) || input.CacheRatePriorityWeight < 0 || input.CacheRatePriorityWeight > maxPriorityWeight {
 		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_PRIORITY_WEIGHT", Message: "缓存率权重必须为 0 到 100"}
 	}
+	if input.ScoreBandThreshold == 0 {
+		input.ScoreBandThreshold = 0.05
+	}
+	if input.ScoreDebounceCount == 0 {
+		input.ScoreDebounceCount = 3
+	}
+	if input.ScoreMinHoldSeconds == 0 {
+		input.ScoreMinHoldSeconds = 600
+	}
+	if input.ScoreTokenThreshold == 0 {
+		input.ScoreTokenThreshold = 10000
+	}
+	if input.ScoreFreshnessHours == 0 {
+		input.ScoreFreshnessHours = 24
+	}
+	if input.ReferenceRate != nil && (!isFinite(*input.ReferenceRate) || *input.ReferenceRate <= 0) {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_REFERENCE_RATE", Message: "参考倍率必须大于 0"}
+	}
+	if !isFinite(input.ScoreBandThreshold) || input.ScoreBandThreshold < 0 || input.ScoreBandThreshold > 10 {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_BAND_THRESHOLD", Message: "合档阈值必须为 0 到 10"}
+	}
+	if input.ScoreDebounceCount < 1 || input.ScoreDebounceCount > 20 {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_DEBOUNCE_COUNT", Message: "防抖次数必须为 1 到 20"}
+	}
+	if input.ScoreMinHoldSeconds < 0 || input.ScoreMinHoldSeconds > 86400 {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_MIN_HOLD", Message: "最短保持时间必须为 0 到 86400 秒"}
+	}
+	if input.ScoreTokenThreshold < 0 || input.ScoreTokenThreshold > 10_000_000 {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_TOKEN_THRESHOLD", Message: "样本 token 门槛必须为 0 到 10,000,000"}
+	}
+	if !isFinite(input.ScoreFreshnessHours) || input.ScoreFreshnessHours < 0 || input.ScoreFreshnessHours > 720 {
+		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_FRESHNESS_HOURS", Message: "新鲜度衰减时间必须为 0 到 720 小时"}
+	}
+	if input.ErrorWindowSeconds == 0 {
+		input.ErrorWindowSeconds = 3600
+	}
+	if input.ErrorPageBudget == 0 {
+		input.ErrorPageBudget = 20
+	}
+	if input.ErrorRequestThreshold == 0 {
+		input.ErrorRequestThreshold = 20
+	}
+	if input.ErrorDimensionEnabled {
+		if !isFinite(input.ErrorPriorityWeight) || input.ErrorPriorityWeight < 0 || input.ErrorPriorityWeight > maxPriorityWeight {
+			return &apiError{Status: http.StatusBadRequest, Code: "INVALID_ERROR_WEIGHT", Message: "异常权重必须为 0 到 100"}
+		}
+		if input.ErrorWindowSeconds < 300 || input.ErrorWindowSeconds > 86400 {
+			return &apiError{Status: http.StatusBadRequest, Code: "INVALID_ERROR_WINDOW", Message: "异常统计窗口必须为 300 到 86400 秒"}
+		}
+		if input.ErrorPageBudget < 1 || input.ErrorPageBudget > 200 {
+			return &apiError{Status: http.StatusBadRequest, Code: "INVALID_ERROR_PAGE_BUDGET", Message: "页数预算必须为 1 到 200"}
+		}
+		if input.ErrorRequestThreshold < 1 || input.ErrorRequestThreshold > 10000 {
+			return &apiError{Status: http.StatusBadRequest, Code: "INVALID_ERROR_REQUEST_THRESHOLD", Message: "请求数门槛必须为 1 到 10000"}
+		}
+	}
 	return nil
 }
 
@@ -84,6 +153,10 @@ const siteSelect = `
 	SELECT s.id,s.owner_id,s.name,s.base_url,s.enabled,s.connection_state,s.last_error,s.version_hint,
 	       s.inventory_interval_seconds,s.priority_start,s.priority_step,s.reconcile_interval_seconds,
 	       s.cache_rate_priority_enabled,s.cache_rate_window_seconds,s.rate_priority_weight,s.cache_rate_priority_weight,
+	       s.score_normalization_enabled,s.reference_rate,s.score_band_threshold,s.score_debounce_count,
+	       s.score_min_hold_seconds,s.score_token_threshold,s.score_freshness_hours,s.score_observe_mode,
+	       s.error_dimension_enabled,s.error_priority_weight,s.error_window_seconds,s.error_page_budget,
+	       s.error_request_threshold,s.error_coverage,s.error_last_sync_at,
 	       s.last_inventory_at,s.last_reconcile_at,s.last_cache_sample_at,
 	       count(a.id) FILTER (WHERE a.deleted_at IS NULL),
 	       count(a.id) FILTER (WHERE a.deleted_at IS NULL AND (a.health_enabled OR a.rate_sync_enabled OR a.priority_enabled OR a.guard_enabled)),
@@ -95,6 +168,10 @@ func scanSite(row pgx.Row) (Site, error) {
 	err := row.Scan(&site.ID, &site.OwnerID, &site.Name, &site.BaseURL, &site.Enabled, &site.ConnectionState, &site.LastError, &site.VersionHint,
 		&site.InventoryIntervalSeconds, &site.PriorityStart, &site.PriorityStep, &site.ReconcileIntervalSeconds,
 		&site.CacheRatePriorityEnabled, &site.CacheRateWindowSeconds, &site.RatePriorityWeight, &site.CacheRatePriorityWeight,
+		&site.ScoreNormalizationEnabled, &site.ReferenceRate, &site.ScoreBandThreshold, &site.ScoreDebounceCount,
+		&site.ScoreMinHoldSeconds, &site.ScoreTokenThreshold, &site.ScoreFreshnessHours, &site.ScoreObserveMode,
+		&site.ErrorDimensionEnabled, &site.ErrorPriorityWeight, &site.ErrorWindowSeconds, &site.ErrorPageBudget,
+		&site.ErrorRequestThreshold, &site.ErrorCoverage, &site.ErrorLastSyncAt,
 		&site.LastInventoryAt, &site.LastReconcileAt, &site.LastCacheSampleAt, &site.AccountCount, &site.EnabledAutomationCount, &site.CreatedAt)
 	return site, err
 }
@@ -137,8 +214,8 @@ func (a *App) createSite(w http.ResponseWriter, r *http.Request) error {
 		enabled = *input.Enabled
 	}
 	_, err = a.db.Exec(r.Context(), `
-		INSERT INTO sites(id,owner_id,name,base_url,api_key_ciphertext,enabled,inventory_interval_seconds,priority_start,priority_step,reconcile_interval_seconds,cache_rate_priority_enabled,cache_rate_window_seconds,rate_priority_weight,cache_rate_priority_weight,next_cache_sample_at)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,now())`, siteID, identity.ID, input.Name, input.BaseURL, sealed, enabled, input.InventoryIntervalSeconds, input.PriorityStart, input.PriorityStep, input.ReconcileIntervalSeconds, input.CacheRatePriorityEnabled, input.CacheRateWindowSeconds, input.RatePriorityWeight, input.CacheRatePriorityWeight)
+		INSERT INTO sites(id,owner_id,name,base_url,api_key_ciphertext,enabled,inventory_interval_seconds,priority_start,priority_step,reconcile_interval_seconds,cache_rate_priority_enabled,cache_rate_window_seconds,rate_priority_weight,cache_rate_priority_weight,score_normalization_enabled,reference_rate,score_band_threshold,score_debounce_count,score_min_hold_seconds,score_token_threshold,score_freshness_hours,score_observe_mode,error_dimension_enabled,error_priority_weight,error_window_seconds,error_page_budget,error_request_threshold,next_cache_sample_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,now())`, siteID, identity.ID, input.Name, input.BaseURL, sealed, enabled, input.InventoryIntervalSeconds, input.PriorityStart, input.PriorityStep, input.ReconcileIntervalSeconds, input.CacheRatePriorityEnabled, input.CacheRateWindowSeconds, input.RatePriorityWeight, input.CacheRatePriorityWeight, input.ScoreNormalizationEnabled, input.ReferenceRate, input.ScoreBandThreshold, input.ScoreDebounceCount, input.ScoreMinHoldSeconds, input.ScoreTokenThreshold, input.ScoreFreshnessHours, input.ScoreObserveMode, input.ErrorDimensionEnabled, input.ErrorPriorityWeight, input.ErrorWindowSeconds, input.ErrorPageBudget, input.ErrorRequestThreshold)
 	if err != nil {
 		if strings.Contains(err.Error(), "sites_owner_id_base_url_key") {
 			return &apiError{Status: http.StatusConflict, Code: "SITE_EXISTS", Message: "该站点地址已经存在"}
@@ -186,9 +263,13 @@ func (a *App) updateSite(w http.ResponseWriter, r *http.Request) error {
 		 enabled=CASE WHEN $6::boolean THEN $7 ELSE enabled END,
 		 inventory_interval_seconds=$8,priority_start=$9,priority_step=$10,reconcile_interval_seconds=$11,
 		 cache_rate_priority_enabled=$12,cache_rate_window_seconds=$13,rate_priority_weight=$14,cache_rate_priority_weight=$15,
+		 score_normalization_enabled=$16,reference_rate=$17,score_band_threshold=$18,score_debounce_count=$19,
+		 score_min_hold_seconds=$20,score_token_threshold=$21,score_freshness_hours=$22,score_observe_mode=$23,
+		 error_dimension_enabled=$24,error_priority_weight=$25,error_window_seconds=$26,error_page_budget=$27,
+		 error_request_threshold=$28,
 		 next_inventory_at=LEAST(next_inventory_at,now()),next_reconcile_at=LEAST(next_reconcile_at,now()),
 		 next_cache_sample_at=CASE WHEN $12 THEN LEAST(next_cache_sample_at,now()) ELSE next_cache_sample_at END,updated_at=now()
-		WHERE id=$1 AND owner_id=$2`, siteID, identity.ID, input.Name, input.BaseURL, sealed, input.Enabled != nil, boolValue(input.Enabled), input.InventoryIntervalSeconds, input.PriorityStart, input.PriorityStep, input.ReconcileIntervalSeconds, input.CacheRatePriorityEnabled, input.CacheRateWindowSeconds, input.RatePriorityWeight, input.CacheRatePriorityWeight)
+		WHERE id=$1 AND owner_id=$2`, siteID, identity.ID, input.Name, input.BaseURL, sealed, input.Enabled != nil, boolValue(input.Enabled), input.InventoryIntervalSeconds, input.PriorityStart, input.PriorityStep, input.ReconcileIntervalSeconds, input.CacheRatePriorityEnabled, input.CacheRateWindowSeconds, input.RatePriorityWeight, input.CacheRatePriorityWeight, input.ScoreNormalizationEnabled, input.ReferenceRate, input.ScoreBandThreshold, input.ScoreDebounceCount, input.ScoreMinHoldSeconds, input.ScoreTokenThreshold, input.ScoreFreshnessHours, input.ScoreObserveMode, input.ErrorDimensionEnabled, input.ErrorPriorityWeight, input.ErrorWindowSeconds, input.ErrorPageBudget, input.ErrorRequestThreshold)
 	if err != nil {
 		return err
 	}

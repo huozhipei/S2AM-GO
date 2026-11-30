@@ -486,3 +486,29 @@ func TestSub2ClientAccountUsageStatsReadsTodayWindow(t *testing.T) {
 		t.Fatalf("stats = %#v", stats)
 	}
 }
+
+func TestSub2AccountDecodesUpstreamBillingRateSync(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"enabled without credentials", `{"id":42,"extra":{"upstream_billing_rate_sync_enabled":true}}`, true},
+		{"disabled", `{"id":42,"extra":{"upstream_billing_rate_sync_enabled":false}}`, false},
+		{"missing extra", `{"id":42}`, false},
+		{"null extra", `{"id":42,"extra":null}`, false},
+		{"missing flag", `{"id":42,"extra":{"upstream_billing_probe_enabled":true}}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Reusing a destination must not retain an earlier account's flag.
+			account := Sub2Account{UpstreamBillingRateSyncEnabled: true}
+			if err := json.Unmarshal([]byte(tt.payload), &account); err != nil {
+				t.Fatal(err)
+			}
+			if account.UpstreamBillingRateSyncEnabled != tt.want {
+				t.Fatalf("rate sync enabled = %v, want %v", account.UpstreamBillingRateSyncEnabled, tt.want)
+			}
+		})
+	}
+}

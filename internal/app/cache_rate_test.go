@@ -94,6 +94,58 @@ func TestAssignWeightedPrioritiesCanLetCacheOutrankSlightlyHigherRate(t *testing
 	}
 }
 
+func timePtr(t time.Time) *time.Time { return &t }
+
+func TestMedianFloat64OddEven(t *testing.T) {
+	if medianFloat64([]float64{3, 1, 2}) != 2 {
+		t.Fatal("odd median wrong")
+	}
+	if medianFloat64([]float64{4, 1, 3, 2}) != 2.5 {
+		t.Fatal("even median wrong")
+	}
+	if medianFloat64(nil) != 0 {
+		t.Fatal("empty median wrong")
+	}
+}
+
+func TestAssignNormalizedPrioritiesBasic(t *testing.T) {
+	now := time.Now()
+	accounts := []reconcileAccount{
+		{RemoteID: 1, Rate: float(2.0), PriorityEnabled: true, Platform: "openai", CacheRate: float(0.8), CacheRateTokens: 20000, CacheRateSampledAt: timePtr(now)},
+		{RemoteID: 2, Rate: float(1.0), PriorityEnabled: true, Platform: "openai", CacheRate: float(0.5), CacheRateTokens: 20000, CacheRateSampledAt: timePtr(now)},
+		{RemoteID: 3, Rate: float(1.0), PriorityEnabled: true, Platform: "openai", CacheRate: float(0.5), CacheRateTokens: 20000, CacheRateSampledAt: timePtr(now)},
+	}
+	opts := reconcilePlanOptions{
+		Start: 1, Step: 10,
+		NormEnabled: true, RateWeight: 1.0, CacheWeight: 0.2,
+		BandThreshold: 0.05, TokenThreshold: 10000, FreshnessHours: 24,
+	}
+	buildReconcilePlanWithOptions(accounts, opts)
+	if accounts[1].Desired != accounts[2].Desired {
+		t.Fatalf("equal accounts should share a band: %d vs %d", accounts[1].Desired, accounts[2].Desired)
+	}
+	if accounts[0].Desired <= accounts[1].Desired {
+		t.Fatalf("higher rate should get worse priority: %d vs %d", accounts[0].Desired, accounts[1].Desired)
+	}
+}
+
+func TestAssignNormalizedPrioritiesLowConfidenceFallsToBaseline(t *testing.T) {
+	stale := time.Now().Add(-48 * time.Hour)
+	accounts := []reconcileAccount{
+		{RemoteID: 1, Rate: float(1.0), PriorityEnabled: true, Platform: "p", CacheRate: float(0.9), CacheRateTokens: 5, CacheRateSampledAt: &stale},
+		{RemoteID: 2, Rate: float(1.0), PriorityEnabled: true, Platform: "p", CacheRate: float(0.1), CacheRateTokens: 5, CacheRateSampledAt: &stale},
+	}
+	opts := reconcilePlanOptions{
+		Start: 1, Step: 1,
+		NormEnabled: true, RateWeight: 1.0, CacheWeight: 1.0,
+		BandThreshold: 0.001, TokenThreshold: 10000, FreshnessHours: 24,
+	}
+	buildReconcilePlanWithOptions(accounts, opts)
+	if accounts[0].Desired != accounts[1].Desired {
+		t.Fatalf("zero confidence accounts should land in same band: %d vs %d", accounts[0].Desired, accounts[1].Desired)
+	}
+}
+
 func TestAssignWeightedPrioritiesUsesMeanCacheForMissingSamples(t *testing.T) {
 	accounts := []reconcileAccount{
 		{RemoteID: 1, Priority: 9, Rate: float(1), PriorityEnabled: true, CacheRate: float(1)},

@@ -56,7 +56,9 @@ S2AM-GO 是面向 Sub2API 的轻量账号调度与运维控制台。后端使用
 - `sub2api`：调用托管站点的 `/api/v1/admin/accounts/{id}/upstream-billing-probe`，读取 `effective_rate_multiplier`。
 - `newapi`：直接访问源站，优先读取 `/api/user/self/groups`；仅在端点不受支持时，先验证身份再回退 `/api/pricing`。支持 Bearer/PAT 和完整 Cookie，并可附带 `New-Api-User`。
 
-写回 Sub2API 账号的有效倍率为：
+手动“立即同步倍率”和定时同步都会在回写前读取 Sub2API 账号最新设置。如果账号已开启“同步上游声明倍率”（`extra.upstream_billing_rate_sync_enabled=true`），S2AM-GO 会保留源站查询/探测，但跳过账号倍率回写，以 Sub2API 实际保存的倍率刷新本地数据、排序和分组规则；不会再应用 S2AM-GO 的充值换算比。界面和审计日志会标明已跳过回写。此行为适用于上述两类倍率源。
+
+未开启该开关时，写回 Sub2API 账号的有效倍率为：
 
 ```text
 effective_rate = source_rate / recharge_ratio
@@ -259,6 +261,33 @@ JSONL 与输出到 stdout/journald 的进程诊断日志是两套数据。活动
 
 ## 本地开发
 
+### 一键启动
+
+首次使用时，将 `.env.example` 复制为 `.env`，填写 `S2AM_DATABASE_URL` 和
+`S2AM_MASTER_KEY`（可用 `openssl rand -base64 32` 生成；已有数据库应使用原主密钥）。
+需要预先安装 Go 1.24+、Node.js 20+、npm 和 curl，并准备好可连接的 PostgreSQL。
+
+```bash
+./scripts/dev.sh
+# 或者
+make dev
+```
+
+脚本自动加载根目录 `.env`，执行 `npm ci`、前端构建和 Go 编译，等待后端就绪后
+启动 Vite 热更新。构建日志、后端日志和前端日志都实时输出到当前控制台。
+前端访问 `http://127.0.0.1:5173/`，后端访问 `http://127.0.0.1:33777/`。
+`S2AM_LISTEN_ADDR` 应设为 `127.0.0.1:33777`（与 Vite 代理一致）。
+
+- 按 `Ctrl+C` 同时停止本次启动的两个服务；任一服务退出时，脚本也会停止另一个。
+- 端口被占用时直接报错，不会终止其他已有服务。
+- 数据库认证失败时会输出错误并退出，不会启动一个无法使用 API 的前端。
+- 默认持续等待后端完成迁移并就绪，每 10 秒输出等待进度。可设置 `S2AM_DEV_STARTUP_TIMEOUT=300 ./scripts/dev.sh` 限制等待时间（单位秒，`0` 表示不限时）；超时会停止后端并中断尚未完成的迁移。
+- 前端支持热更新；修改 Go 代码后需停止并重新运行脚本。
+- **启动会遵循 `S2AM_AUTO_MIGRATE` 配置（默认开启）执行数据库迁移，请确认连接的是开发数据库。**
+- `.env` 作为本地 Shell 文件加载，请只使用可信内容；不要提交数据库密码或主密钥。
+
+### 手动启动
+
 1. 创建 PostgreSQL 数据库。
 2. 根据 `.env.example` 导出环境变量。
 3. 构建前端，再运行 Go 服务。
@@ -280,13 +309,15 @@ npm --prefix web run dev
 
 Vite 默认监听 `5173`，并将 `/api`、`/healthz`、`/readyz` 代理到 `127.0.0.1:33777`。
 
-## 构建 Linux amd64 发布文件
+## 构建 Linux 发布文件
 
 Bash/WSL/Linux：
 
 ```bash
 chmod +x scripts/build-release.sh
 VERSION=vX.Y.Z ./scripts/build-release.sh
+# ARM64 服务器
+TARGET_ARCH=arm64 VERSION=vX.Y.Z ./scripts/build-release.sh
 ```
 
 PowerShell：
@@ -296,12 +327,14 @@ $env:VERSION = "vX.Y.Z"
 ./scripts/build-release.ps1
 ```
 
-脚本会依次执行锁定依赖安装、前端生产构建、`go test ./...`，然后设置 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64`。`dist/` 中只生成：
+脚本会依次执行锁定依赖安装、前端生产构建、`go test ./...`，然后设置 `CGO_ENABLED=0 GOOS=linux` 交叉编译。默认 `TARGET_ARCH=amd64`，也支持 `TARGET_ARCH=arm64`。`dist/` 中生成对应架构的可执行文件和 SHA-256 校验文件，例如：
 
 ```text
 dist/s2am-go-linux-amd64
 dist/s2am-go-linux-amd64.sha256
 ```
+
+ARM64 构建会生成 `dist/s2am-go-linux-arm64` 及对应的 `.sha256` 文件。
 
 在 Windows 上运行发布脚本前应停止 Vite 开发服务器；`npm ci` 会替换 `node_modules`，正在运行的 `esbuild.exe` 会导致 `EPERM` 文件锁错误。
 

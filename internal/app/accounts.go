@@ -34,6 +34,8 @@ var accountSelect = fmt.Sprintf(`
 	       a.health_state,a.consecutive_failures,a.consecutive_recovery_successes,a.managed_hold,a.last_probe_at,a.last_probe_latency_ms,a.last_success_at,a.last_failure_at,
 	       a.last_failure_reason,a.last_failure_http_status,a.last_rate_sync_at,a.last_error,
 	       a.cache_rate,a.cache_rate_tokens,a.cache_rate_sampled_at,
+	       a.error_rate,a.error_rate_requests,a.error_rate_sampled_at,
+	       a.score_last,a.score_suggest_priority,a.score_suggest_reason,a.score_suggest_at,
 	       COALESCE(uptime.successes,0),COALESCE(uptime.total,0),uptime.window_started_at,uptime.window_ended_at,
 	       COALESCE(uptime.timeline,''),
 	       COALESCE((SELECT jsonb_agg(jsonb_build_object('id',g.id,'remote_id',g.remote_id,'name',g.name,'rate_multiplier',g.rate_multiplier,'priority',m.group_priority) ORDER BY g.name)
@@ -71,6 +73,8 @@ func scanAccount(row rowScanner) (Account, error) {
 		&account.LastProbeAt, &account.LastProbeLatencyMS, &account.LastSuccessAt, &account.LastFailureAt, &account.LastFailureReason,
 		&account.LastFailureHTTPStatus, &account.LastRateSyncAt, &account.LastError,
 		&account.CacheRate, &account.CacheRateTokens, &account.CacheRateSampledAt,
+		&account.ErrorRate, &account.ErrorRateRequests, &account.ErrorRateSampledAt,
+		&account.ScoreLast, &account.ScoreSuggestPriority, &account.ScoreSuggestReason, &account.ScoreSuggestAt,
 		&account.UptimeSuccesses, &account.UptimeTotal, &account.UptimeWindowStartedAt, &account.UptimeWindowEndedAt,
 		&account.UptimeTimeline, &groups,
 	)
@@ -1073,9 +1077,10 @@ func (a *App) listAccountModels(w http.ResponseWriter, r *http.Request) error {
 }
 
 type rateSyncOutcome struct {
-	SourceRate    float64 `json:"source_rate"`
-	EffectiveRate float64 `json:"effective_rate"`
-	Endpoint      string  `json:"endpoint"`
+	SourceRate       float64 `json:"source_rate"`
+	EffectiveRate    float64 `json:"effective_rate"`
+	Endpoint         string  `json:"endpoint"`
+	WritebackSkipped bool    `json:"writeback_skipped"`
 }
 
 func (a *App) runRateSync(ctx context.Context, work AccountWork, actorID string) (rateSyncOutcome, error) {
@@ -1134,16 +1139,15 @@ func (a *App) runRateSync(ctx context.Context, work AccountWork, actorID string)
 	if !isFinite(outcome.EffectiveRate) || outcome.EffectiveRate < 0 {
 		return outcome, errors.New("源站返回了无效倍率")
 	}
-	remote, err := client.UpdateAccount(timeoutCtx, work.RemoteID, upstream.AccountUpdate{RateMultiplier: &outcome.EffectiveRate})
+	remote, skipped, err := syncAccountRateWriteback(timeoutCtx, client, work.RemoteID, outcome.EffectiveRate)
 	if err != nil {
 		a.recordRateFailure(ctx, work, err)
 		return outcome, err
 	}
-	if remote.RateMultiplier == nil || math.Abs(*remote.RateMultiplier-outcome.EffectiveRate) > 1e-7 {
-		err := errors.New("Sub2API 未持久化账号倍率")
-		a.recordRateFailure(ctx, work, err)
-		return outcome, err
-	}
+	outcome.WritebackSkipped = skipped
+	// Use the persisted rate for local sorting and group rules, including when
+	// Sub2API owns rate synchronization and our recharge ratio is not applied.
+	outcome.EffectiveRate = *remote.RateMultiplier
 	isNewAPI := work.SourceType == "newapi"
 	_, err = a.db.Exec(ctx, `
 		UPDATE upstream_accounts SET
@@ -1156,9 +1160,35 @@ func (a *App) runRateSync(ctx context.Context, work AccountWork, actorID string)
 		return outcome, err
 	}
 	_, _ = a.db.Exec(ctx, `UPDATE sites SET next_reconcile_at=LEAST(next_reconcile_at,now()) WHERE id=$1`, work.SiteID)
-	_ = a.audit(ctx, work.OwnerID, actorID, work.SiteID, work.ID, "account.rate_sync", "success", map[string]any{"source_rate": outcome.SourceRate, "effective_rate": outcome.EffectiveRate, "endpoint": outcome.Endpoint})
+	_ = a.audit(ctx, work.OwnerID, actorID, work.SiteID, work.ID, "account.rate_sync", "success", map[string]any{"source_rate": outcome.SourceRate, "effective_rate": outcome.EffectiveRate, "endpoint": outcome.Endpoint, "writeback_skipped": outcome.WritebackSkipped})
 	a.applyEnabledGroupRulesForSourceAccount(ctx, work.ID)
 	return outcome, nil
+}
+
+// syncAccountRateWriteback checks the current remote settings after the source
+// query/probe, since the probe may already have synchronized the account rate.
+func syncAccountRateWriteback(ctx context.Context, client *upstream.Sub2Client, accountID int64, rate float64) (upstream.Sub2Account, bool, error) {
+	remote, err := client.GetAccount(ctx, accountID)
+	if err != nil {
+		return remote, false, err
+	}
+	if remote.UpstreamBillingRateSyncEnabled {
+		if remote.RateMultiplier == nil {
+			return remote, true, errors.New("Sub2API 未返回账号实际倍率")
+		}
+		if *remote.RateMultiplier < 0 {
+			return remote, true, errors.New("invalid account rate multiplier")
+		}
+		return remote, true, nil
+	}
+	remote, err = client.UpdateAccount(ctx, accountID, upstream.AccountUpdate{RateMultiplier: &rate})
+	if err != nil {
+		return remote, false, err
+	}
+	if remote.RateMultiplier == nil || math.Abs(*remote.RateMultiplier-rate) > 1e-7 {
+		return remote, false, errors.New("Sub2API 未持久化账号倍率")
+	}
+	return remote, false, nil
 }
 
 func (a *App) recordRateFailure(ctx context.Context, work AccountWork, err error) {
@@ -1316,6 +1346,19 @@ type reconcileAccount struct {
 	CacheRate       *float64
 	Desired         int
 	Violation       bool
+	Platform          string
+	CacheRateTokens   int64
+	CacheRateSampledAt *time.Time
+	ErrorRate            *float64
+	ErrorRateRequests    int
+	ErrorRateSampledAt   *time.Time
+	Score                float64
+	SuggestBand       int
+	SuggestReason     string
+	CurrentBand       int
+	PendingBand       *int
+	PendingCount      int
+	LastChangedAt     *time.Time
 }
 
 type ReconcileResult struct {
@@ -1332,20 +1375,48 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	var start, step int
 	var cacheEnabled bool
 	var rateWeight, cacheWeight float64
-	if err := a.db.QueryRow(ctx, `SELECT priority_start,priority_step,cache_rate_priority_enabled,rate_priority_weight,cache_rate_priority_weight FROM sites WHERE id=$1`, siteID).Scan(&start, &step, &cacheEnabled, &rateWeight, &cacheWeight); err != nil {
+	var normEnabled, observeMode bool
+	var referenceRate *float64
+	var bandThreshold, freshnessHours float64
+	var debounceCount, minHoldSeconds int
+	var tokenThreshold int64
+	var errorEnabled bool
+	var errorWeight float64
+	var errorCoverage string
+	var errorRequestThreshold int
+	if err := a.db.QueryRow(ctx, `SELECT priority_start,priority_step,cache_rate_priority_enabled,rate_priority_weight,cache_rate_priority_weight,
+		score_normalization_enabled,reference_rate,score_band_threshold,score_debounce_count,
+		score_min_hold_seconds,score_token_threshold,score_freshness_hours,score_observe_mode,
+		error_dimension_enabled,error_priority_weight,COALESCE(error_coverage,'ok'),error_request_threshold
+		FROM sites WHERE id=$1`, siteID).Scan(&start, &step, &cacheEnabled, &rateWeight, &cacheWeight,
+		&normEnabled, &referenceRate, &bandThreshold, &debounceCount, &minHoldSeconds, &tokenThreshold, &freshnessHours, &observeMode,
+		&errorEnabled, &errorWeight, &errorCoverage, &errorRequestThreshold); err != nil {
 		return ReconcileResult{}, err
 	}
-	if cacheEnabled {
+	if cacheEnabled || normEnabled {
 		if actorID != "" {
 			if sampleErr := a.sampleSiteCacheRates(ctx, siteID, ownerFilter); sampleErr != nil && ctx.Err() == nil {
 				a.logger.Warn("cache rate sample before reconcile failed", slog.String("site_id", siteID), slog.Any("error", sampleErr))
 			}
 		}
 	}
+	if errorEnabled && normEnabled && actorID != "" {
+		coverage, sampleErr := a.sampleSiteErrorRates(ctx, siteID, ownerFilter)
+		if sampleErr != nil && ctx.Err() == nil {
+			a.logger.Warn("error rate sample before reconcile failed", slog.String("site_id", siteID), slog.Any("error", sampleErr))
+		}
+		errorCoverage = coverage
+	}
 	rows, err := a.db.Query(ctx, `
-		SELECT a.id,a.remote_id,a.name,a.priority,a.rate_multiplier,a.priority_enabled,a.guard_enabled,a.guard_operator,a.guard_priority,a.guard_holding,a.guard_restore_priority,a.cache_rate,
-		COALESCE((SELECT jsonb_agg(jsonb_build_object('id',g.id,'remote_id',g.remote_id,'name',g.name,'rate_multiplier',g.rate_multiplier,'priority',m.group_priority)) FROM account_group_memberships m JOIN upstream_groups g ON g.id=m.group_id WHERE m.account_id=a.id AND g.deleted_at IS NULL),'[]'::jsonb)
-		FROM upstream_accounts a WHERE a.site_id=$1 AND a.deleted_at IS NULL AND (a.priority_enabled OR a.guard_enabled OR a.guard_holding)`, siteID)
+		SELECT a.id,a.remote_id,a.name,a.platform,a.priority,a.rate_multiplier,
+		       a.priority_enabled,a.guard_enabled,a.guard_operator,a.guard_priority,
+		       a.guard_holding,a.guard_restore_priority,a.cache_rate,a.cache_rate_tokens,a.cache_rate_sampled_at,
+		       a.error_rate,a.error_rate_requests,a.error_rate_sampled_at,
+		       COALESCE(ss.current_band,-1),ss.pending_band,COALESCE(ss.pending_count,0),ss.last_changed_at,
+		       COALESCE((SELECT jsonb_agg(jsonb_build_object('id',g.id,'remote_id',g.remote_id,'name',g.name,'rate_multiplier',g.rate_multiplier,'priority',m.group_priority)) FROM account_group_memberships m JOIN upstream_groups g ON g.id=m.group_id WHERE m.account_id=a.id AND g.deleted_at IS NULL),'[]'::jsonb)
+		FROM upstream_accounts a
+		LEFT JOIN account_score_state ss ON ss.account_id=a.id
+		WHERE a.site_id=$1 AND a.deleted_at IS NULL AND (a.priority_enabled OR a.guard_enabled OR a.guard_holding)`, siteID)
 	if err != nil {
 		return ReconcileResult{}, err
 	}
@@ -1353,7 +1424,12 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	for rows.Next() {
 		var account reconcileAccount
 		var groups []byte
-		if err := rows.Scan(&account.ID, &account.RemoteID, &account.Name, &account.Priority, &account.Rate, &account.PriorityEnabled, &account.GuardEnabled, &account.GuardOperator, &account.GuardPriority, &account.GuardHolding, &account.RestorePriority, &account.CacheRate, &groups); err != nil {
+		if err := rows.Scan(&account.ID, &account.RemoteID, &account.Name, &account.Platform, &account.Priority, &account.Rate,
+			&account.PriorityEnabled, &account.GuardEnabled, &account.GuardOperator, &account.GuardPriority,
+			&account.GuardHolding, &account.RestorePriority, &account.CacheRate, &account.CacheRateTokens, &account.CacheRateSampledAt,
+			&account.ErrorRate, &account.ErrorRateRequests, &account.ErrorRateSampledAt,
+			&account.CurrentBand, &account.PendingBand, &account.PendingCount, &account.LastChangedAt,
+			&groups); err != nil {
 			rows.Close()
 			return ReconcileResult{}, err
 		}
@@ -1363,41 +1439,135 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	}
 	rows.Close()
 
-	buildReconcilePlanWithOptions(accounts, reconcilePlanOptions{Start: start, Step: step, CacheEnabled: cacheEnabled, RateWeight: rateWeight, CacheWeight: cacheWeight})
+	buildReconcilePlanWithOptions(accounts, reconcilePlanOptions{
+		Start: start, Step: step,
+		CacheEnabled: cacheEnabled, RateWeight: rateWeight, CacheWeight: cacheWeight,
+		NormEnabled: normEnabled, ReferenceRate: referenceRate,
+		BandThreshold: bandThreshold, DebounceCount: debounceCount,
+		MinHoldSeconds: minHoldSeconds, TokenThreshold: tokenThreshold,
+		FreshnessHours: freshnessHours, ObserveMode: observeMode,
+		ErrorEnabled: errorEnabled, ErrorWeight: errorWeight,
+		ErrorCoverage: errorCoverage, ErrorRequestThreshold: errorRequestThreshold,
+	})
+
+	// 防抖：只在 normEnabled 时运行
+	var scoreNow time.Time
+	if normEnabled {
+		scoreNow = time.Now().UTC()
+		for i := range accounts {
+			acc := &accounts[i]
+			if !acc.PriorityEnabled {
+				continue
+			}
+			newBand := acc.SuggestBand
+			if acc.CurrentBand < 0 {
+				acc.CurrentBand = newBand
+				acc.PendingBand = nil
+				acc.PendingCount = 0
+				t := scoreNow
+				acc.LastChangedAt = &t
+			} else if newBand == acc.CurrentBand {
+				acc.PendingBand = nil
+				acc.PendingCount = 0
+			} else {
+				if acc.PendingBand != nil && *acc.PendingBand == newBand {
+					acc.PendingCount++
+				} else {
+					nb := newBand
+					acc.PendingBand = &nb
+					acc.PendingCount = 1
+				}
+				holdOK := acc.LastChangedAt == nil || scoreNow.Sub(*acc.LastChangedAt) >= time.Duration(minHoldSeconds)*time.Second
+				if acc.PendingCount >= debounceCount && holdOK {
+					acc.CurrentBand = newBand
+					acc.PendingBand = nil
+					acc.PendingCount = 0
+					t := scoreNow
+					acc.LastChangedAt = &t
+				}
+			}
+			if !acc.Violation {
+				acc.Desired = start + acc.CurrentBand*step
+			}
+		}
+	}
 
 	client, err := a.sub2Client(site)
 	if err != nil {
 		return ReconcileResult{}, err
 	}
 	result := ReconcileResult{Evaluated: len(accounts)}
-	for _, account := range accounts {
+	for i := range accounts {
+		account := accounts[i]
 		if account.Desired == account.Priority && account.Violation == account.GuardHolding {
+			if normEnabled && account.PriorityEnabled {
+				a.saveAccountScoreState(ctx, siteID, account, scoreNow)
+			}
 			continue
 		}
 		if account.Desired != account.Priority {
-			requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			remote, updateErr := client.UpdateAccount(requestCtx, account.RemoteID, upstream.AccountUpdate{Priority: &account.Desired})
-			cancel()
-			if updateErr != nil || remote.Priority != account.Desired {
-				result.Failed++
-				message := "Sub2API did not persist priority"
-				if updateErr != nil {
-					message = updateErr.Error()
+			if !observeMode || !normEnabled {
+				requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				remote, updateErr := client.UpdateAccount(requestCtx, account.RemoteID, upstream.AccountUpdate{Priority: &account.Desired})
+				cancel()
+				if updateErr != nil || remote.Priority != account.Desired {
+					result.Failed++
+					message := "Sub2API did not persist priority"
+					if updateErr != nil {
+						message = updateErr.Error()
+					}
+					_ = a.audit(ctx, site.OwnerID, actorID, siteID, account.ID, "account.priority.reconcile", "failed", map[string]any{"error": message, "desired": account.Desired})
+					if normEnabled && account.PriorityEnabled {
+						a.saveAccountScoreState(ctx, siteID, account, scoreNow)
+					}
+					continue
 				}
-				_ = a.audit(ctx, site.OwnerID, actorID, siteID, account.ID, "account.priority.reconcile", "failed", map[string]any{"error": message, "desired": account.Desired})
+				result.Changed++
+			}
+		}
+		if !observeMode || !normEnabled {
+			_, updateErr := a.db.Exec(ctx, `UPDATE upstream_accounts SET priority=$2,guard_restore_priority=CASE WHEN $3 AND NOT guard_holding THEN priority ELSE guard_restore_priority END,guard_holding=$3,updated_at=now() WHERE id=$1`, account.ID, account.Desired, account.Violation)
+			if updateErr != nil {
+				result.Failed++
+				if normEnabled && account.PriorityEnabled {
+					a.saveAccountScoreState(ctx, siteID, account, scoreNow)
+				}
 				continue
+			}
+			_ = a.audit(ctx, site.OwnerID, actorID, siteID, account.ID, "account.priority.reconcile", "success", map[string]any{"before": account.Priority, "after": account.Desired, "guard": account.Violation})
+		} else {
+			// 观察模式：跳过优先级回写，但 guard 状态变更（健康停调/恢复）仍需写入
+			if account.Violation != account.GuardHolding {
+				_, _ = a.db.Exec(ctx, `UPDATE upstream_accounts SET guard_restore_priority=CASE WHEN $2 AND NOT guard_holding THEN priority ELSE guard_restore_priority END,guard_holding=$2,updated_at=now() WHERE id=$1`, account.ID, account.Violation)
 			}
 			result.Changed++
 		}
-		_, updateErr := a.db.Exec(ctx, `UPDATE upstream_accounts SET priority=$2,guard_restore_priority=CASE WHEN $3 AND NOT guard_holding THEN priority ELSE guard_restore_priority END,guard_holding=$3,updated_at=now() WHERE id=$1`, account.ID, account.Desired, account.Violation)
-		if updateErr != nil {
-			result.Failed++
-			continue
+		if normEnabled && account.PriorityEnabled {
+			a.saveAccountScoreState(ctx, siteID, account, scoreNow)
 		}
-		_ = a.audit(ctx, site.OwnerID, actorID, siteID, account.ID, "account.priority.reconcile", "success", map[string]any{"before": account.Priority, "after": account.Desired, "guard": account.Violation})
 	}
 	_, _ = a.db.Exec(ctx, `UPDATE sites SET last_reconcile_at=now(),next_reconcile_at=now()+reconcile_interval_seconds*interval '1 second',reconcile_lease_until=NULL,updated_at=now() WHERE id=$1`, siteID)
 	return result, nil
+}
+
+func (a *App) saveAccountScoreState(ctx context.Context, siteID string, account reconcileAccount, now time.Time) {
+	var pendingBandArg any
+	if account.PendingBand != nil {
+		pendingBandArg = *account.PendingBand
+	}
+	_, _ = a.db.Exec(ctx, `
+		INSERT INTO account_score_state(account_id,site_id,current_band,pending_band,pending_count,last_changed_at,updated_at)
+		VALUES($1,$2,$3,$4,$5,$6,now())
+		ON CONFLICT(account_id) DO UPDATE SET
+			current_band=EXCLUDED.current_band,
+			pending_band=EXCLUDED.pending_band,
+			pending_count=EXCLUDED.pending_count,
+			last_changed_at=EXCLUDED.last_changed_at,
+			updated_at=now()`,
+		account.ID, siteID, account.CurrentBand, pendingBandArg, account.PendingCount, account.LastChangedAt)
+	suggestReason := account.SuggestReason
+	_, _ = a.db.Exec(ctx, `UPDATE upstream_accounts SET score_last=$2,score_suggest_priority=$3,score_suggest_reason=$4,score_suggest_at=$5,updated_at=now() WHERE id=$1`,
+		account.ID, account.Score, account.Desired, suggestReason, now)
 }
 
 func buildReconcilePlan(accounts []reconcileAccount, start, step int) {
@@ -1414,7 +1584,9 @@ func buildReconcilePlanWithOptions(accounts []reconcileAccount, options reconcil
 			sortable = append(sortable, &accounts[index])
 		}
 	}
-	if options.CacheEnabled && (options.RateWeight > 0 || options.CacheWeight > 0) {
+	if options.NormEnabled {
+		assignNormalizedPriorities(sortable, start, step, options)
+	} else if options.CacheEnabled && (options.RateWeight > 0 || options.CacheWeight > 0) {
 		assignWeightedPriorities(sortable, start, step, options.RateWeight, options.CacheWeight)
 	} else {
 		sort.SliceStable(sortable, func(i, j int) bool {

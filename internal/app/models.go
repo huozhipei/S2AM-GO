@@ -28,6 +28,21 @@ type Site struct {
 	CacheRateWindowSeconds   int        `json:"cache_rate_window_seconds"`
 	RatePriorityWeight       float64    `json:"rate_priority_weight"`
 	CacheRatePriorityWeight  float64    `json:"cache_rate_priority_weight"`
+	ScoreNormalizationEnabled bool     `json:"score_normalization_enabled"`
+	ReferenceRate             *float64 `json:"reference_rate,omitempty"`
+	ScoreBandThreshold        float64  `json:"score_band_threshold"`
+	ScoreDebounceCount        int      `json:"score_debounce_count"`
+	ScoreMinHoldSeconds       int      `json:"score_min_hold_seconds"`
+	ScoreTokenThreshold       int64    `json:"score_token_threshold"`
+	ScoreFreshnessHours       float64  `json:"score_freshness_hours"`
+	ScoreObserveMode          bool     `json:"score_observe_mode"`
+	ErrorDimensionEnabled     bool     `json:"error_dimension_enabled"`
+	ErrorPriorityWeight       float64  `json:"error_priority_weight"`
+	ErrorWindowSeconds        int      `json:"error_window_seconds"`
+	ErrorPageBudget           int      `json:"error_page_budget"`
+	ErrorRequestThreshold     int      `json:"error_request_threshold"`
+	ErrorCoverage             string   `json:"error_coverage"`
+	ErrorLastSyncAt           *time.Time `json:"error_last_sync_at,omitempty"`
 	LastInventoryAt          *time.Time `json:"last_inventory_at,omitempty"`
 	LastReconcileAt          *time.Time `json:"last_reconcile_at,omitempty"`
 	LastCacheSampleAt        *time.Time `json:"last_cache_sample_at,omitempty"`
@@ -104,6 +119,13 @@ type Account struct {
 	UptimeWindowEndedAt          *time.Time     `json:"uptime_window_ended_at,omitempty"`
 	UptimeTimeline               string         `json:"uptime_timeline"`
 	Groups                       []GroupSummary `json:"groups"`
+	ScoreLast            *float64   `json:"score_last,omitempty"`
+	ScoreSuggestPriority *int       `json:"score_suggest_priority,omitempty"`
+	ScoreSuggestReason   *string    `json:"score_suggest_reason,omitempty"`
+	ScoreSuggestAt       *time.Time `json:"score_suggest_at,omitempty"`
+	ErrorRate            *float64   `json:"error_rate,omitempty"`
+	ErrorRateRequests    int        `json:"error_rate_requests"`
+	ErrorRateSampledAt   *time.Time `json:"error_rate_sampled_at,omitempty"`
 }
 
 type Identity struct {
