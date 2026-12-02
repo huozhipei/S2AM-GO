@@ -1334,6 +1334,7 @@ func isFinite(value float64) bool { return !math.IsNaN(value) && !math.IsInf(val
 type reconcileAccount struct {
 	CostSnapshot       CostSnapshot
 	CostBlocked        bool
+	Scored             bool
 	ID                 string
 	RemoteID           int64
 	Name               string
@@ -1374,7 +1375,7 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	if err != nil {
 		return ReconcileResult{}, err
 	}
-	var start, step int
+	var start, step, cacheWindowSeconds int
 	var cacheEnabled bool
 	var rateWeight, cacheWeight float64
 	var normEnabled, observeMode bool
@@ -1383,10 +1384,10 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	var debounceCount, minHoldSeconds int
 	var tokenThreshold int64
 	var policy RankingPolicy
-	if err := a.db.QueryRow(ctx, `SELECT priority_start,priority_step,cache_rate_priority_enabled,rate_priority_weight,cache_rate_priority_weight,
+	if err := a.db.QueryRow(ctx, `SELECT priority_start,priority_step,cache_rate_priority_enabled,cache_rate_window_seconds,rate_priority_weight,cache_rate_priority_weight,
 		score_normalization_enabled,reference_rate,score_band_threshold,score_debounce_count,
 		score_min_hold_seconds,score_token_threshold,score_freshness_hours,score_observe_mode,ranking_policy
-		FROM sites WHERE id=$1`, siteID).Scan(&start, &step, &cacheEnabled, &rateWeight, &cacheWeight,
+		FROM sites WHERE id=$1`, siteID).Scan(&start, &step, &cacheEnabled, &cacheWindowSeconds, &rateWeight, &cacheWeight,
 		&normEnabled, &referenceRate, &bandThreshold, &debounceCount, &minHoldSeconds, &tokenThreshold, &freshnessHours, &observeMode, &policy); err != nil {
 		return ReconcileResult{}, err
 	}
@@ -1450,6 +1451,14 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	}
 	rows.Close()
 
+	scoreNow := time.Now().UTC()
+	if normEnabled && !policy.CostEnabled {
+		if cacheWindowSeconds < minCacheRateWindowSeconds {
+			cacheWindowSeconds = defaultCacheRateWindowSeconds
+		}
+		a.applyDecayingCacheRates(ctx, siteID, accounts, time.Duration(cacheWindowSeconds)*time.Second, freshnessHours, scoreNow)
+	}
+
 	buildReconcilePlanWithOptions(accounts, reconcilePlanOptions{
 		Start: start, Step: step, Policy: policy,
 		CacheEnabled: cacheEnabled, RateWeight: rateWeight, CacheWeight: cacheWeight,
@@ -1460,49 +1469,8 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	})
 
 	// 防抖：只在 normEnabled 时运行
-	var scoreNow time.Time
 	if normEnabled {
-		scoreNow = time.Now().UTC()
-		for i := range accounts {
-			acc := &accounts[i]
-			if acc.CostBlocked {
-				acc.PendingBand = nil
-				acc.PendingCount = 0
-			}
-			if !acc.PriorityEnabled || acc.CostBlocked {
-				continue
-			}
-			newBand := acc.SuggestBand
-			if acc.CurrentBand < 0 {
-				acc.CurrentBand = newBand
-				acc.PendingBand = nil
-				acc.PendingCount = 0
-				t := scoreNow
-				acc.LastChangedAt = &t
-			} else if newBand == acc.CurrentBand {
-				acc.PendingBand = nil
-				acc.PendingCount = 0
-			} else {
-				if acc.PendingBand != nil && *acc.PendingBand == newBand {
-					acc.PendingCount++
-				} else {
-					nb := newBand
-					acc.PendingBand = &nb
-					acc.PendingCount = 1
-				}
-				holdOK := acc.LastChangedAt == nil || scoreNow.Sub(*acc.LastChangedAt) >= time.Duration(minHoldSeconds)*time.Second
-				if acc.PendingCount >= debounceCount && holdOK {
-					acc.CurrentBand = newBand
-					acc.PendingBand = nil
-					acc.PendingCount = 0
-					t := scoreNow
-					acc.LastChangedAt = &t
-				}
-			}
-			if !acc.Violation {
-				acc.Desired = start + acc.CurrentBand*step
-			}
-		}
+		applyNormalizedDebounce(accounts, start, step, debounceCount, minHoldSeconds, scoreNow)
 	}
 
 	client, err := a.sub2Client(site)
@@ -1565,6 +1533,73 @@ func (a *App) reconcileSite(ctx context.Context, siteID, ownerFilter, actorID st
 	return result, nil
 }
 
+func applyNormalizedDebounce(accounts []reconcileAccount, start, step, debounceCount, minHoldSeconds int, scoreNow time.Time) {
+	if debounceCount < 1 {
+		debounceCount = 1
+	}
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.CostBlocked || !acc.Scored {
+			acc.PendingBand = nil
+			acc.PendingCount = 0
+			if acc.PriorityEnabled && !acc.Scored && acc.SuggestReason == "" {
+				acc.SuggestReason = "缺少有效账号倍率，保留当前优先级"
+			}
+		}
+		if !acc.PriorityEnabled || acc.CostBlocked || !acc.Scored {
+			continue
+		}
+		newBand := acc.SuggestBand
+		if acc.CurrentBand < 0 {
+			acc.CurrentBand = newBand
+			acc.PendingBand = nil
+			acc.PendingCount = 0
+			t := scoreNow
+			acc.LastChangedAt = &t
+		} else if newBand == acc.CurrentBand {
+			acc.PendingBand = nil
+			acc.PendingCount = 0
+		} else {
+			// 方向性防抖：连续 N 次同方向跨档即生效，并取窗口内最保守的目标档位，
+			// 避免前序档位合并/拆分引起目标档位小幅跳动而导致 PendingCount 反复重置。
+			sameDirection := false
+			if acc.PendingBand != nil {
+				if newBand < acc.CurrentBand && *acc.PendingBand < acc.CurrentBand {
+					sameDirection = true
+					if newBand > *acc.PendingBand {
+						*acc.PendingBand = newBand
+					}
+				} else if newBand > acc.CurrentBand && *acc.PendingBand > acc.CurrentBand {
+					sameDirection = true
+					if newBand < *acc.PendingBand {
+						*acc.PendingBand = newBand
+					}
+				}
+			}
+			if sameDirection {
+				acc.PendingCount++
+			} else {
+				nb := newBand
+				acc.PendingBand = &nb
+				acc.PendingCount = 1
+			}
+			holdOK := acc.LastChangedAt == nil || scoreNow.Sub(*acc.LastChangedAt) >= time.Duration(minHoldSeconds)*time.Second
+			if acc.PendingCount >= debounceCount && holdOK {
+				acc.CurrentBand = *acc.PendingBand
+				acc.PendingBand = nil
+				acc.PendingCount = 0
+				t := scoreNow
+				acc.LastChangedAt = &t
+			} else if acc.PendingBand != nil {
+				acc.SuggestReason += fmt.Sprintf(" pending_band=%d(%d/%d)", *acc.PendingBand, acc.PendingCount, debounceCount)
+			}
+		}
+		if !acc.Violation {
+			acc.Desired = start + acc.CurrentBand*step
+		}
+	}
+}
+
 func (a *App) saveAccountScoreState(ctx context.Context, siteID string, account reconcileAccount, now time.Time) {
 	var pendingBandArg any
 	if account.PendingBand != nil {
@@ -1583,7 +1618,7 @@ func (a *App) saveAccountScoreState(ctx context.Context, siteID string, account 
 	suggestReason := account.SuggestReason
 	var score any = account.Score
 	var desired any = account.Desired
-	if account.CostBlocked {
+	if !account.Scored || account.CostBlocked {
 		score = nil
 		desired = nil
 	}

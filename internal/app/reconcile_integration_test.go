@@ -176,4 +176,37 @@ func TestRankingObservationAndCacheFreshnessIntegration(t *testing.T) {
 			t.Fatalf("missing samples marked fresh: %+v", missing)
 		}
 	})
+
+	t.Run("idle low-cache account decays from last active sample instead of baseline amnesia", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		exec(t, `DELETE FROM account_cache_samples WHERE site_id=$1`, siteID)
+		exec(t, `DELETE FROM account_score_state WHERE site_id=$1`, siteID)
+		// firstID is currently active with 70% cache rate; secondID had 20% cache rate 90m ago and zero traffic since.
+		// A 3rd peer at 80% makes the platform median baseline 75%, which would wrongly beat 70% if secondID suffered instant amnesia.
+		thirdID := uuid.NewString()
+		exec(t, `INSERT INTO upstream_accounts(id,site_id,remote_id,name,platform,priority,rate_multiplier,priority_enabled,
+			cache_rate,cache_rate_tokens,cache_rate_sampled_at) VALUES($1,$2,2999,'third',' OpenAI ',3,0.04,true,0.80,100000,$3)`, thirdID, siteID, now)
+		exec(t, `UPDATE upstream_accounts SET cache_rate=0.70,cache_rate_tokens=100000,cache_rate_sampled_at=$2,priority=2 WHERE id=$1`, firstID, now)
+		exec(t, `UPDATE upstream_accounts SET cache_rate=NULL,cache_rate_tokens=0,cache_rate_sampled_at=NULL,priority=3 WHERE id=$1`, secondID)
+		exec(t, `INSERT INTO account_cache_samples(account_id,site_id,sampled_at,input_tokens,cache_creation_tokens,cache_read_tokens) VALUES
+			($1,$2,$3,10000,0,10000),
+			($1,$2,$4,90000,0,30000),
+			($1,$2,$5,90000,0,30000)`,
+			secondID, siteID, now.Add(-2*time.Hour), now.Add(-90*time.Minute), now.Add(-5*time.Minute))
+
+		result, err := application.reconcileSite(ctx, siteID, ownerID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Failed != 0 {
+			t.Fatalf("reconcile failed: %+v", result)
+		}
+		aFirst := readAccount(t, firstID)
+		aSecond := readAccount(t, secondID)
+		aThird := readAccount(t, thirdID)
+		if aThird.Priority > aFirst.Priority || aFirst.Priority >= aSecond.Priority {
+			t.Fatalf("idle low-cache account overtook active peer: third=%d first=%d second=%d reason=%v",
+				aThird.Priority, aFirst.Priority, aSecond.Priority, aSecond.ScoreSuggestReason)
+		}
+	})
 }

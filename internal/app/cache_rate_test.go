@@ -218,3 +218,69 @@ func TestCacheSnapshotZeroTrafficKeepsActualSampleTime(t *testing.T) {
 		t.Fatalf("zero-traffic snapshot = %+v", snapshot)
 	}
 }
+
+func TestLastActiveCacheSnapshotPreventsIdleAmnesia(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	activeAt := now.Add(-90 * time.Minute)
+	samples := []cacheSample{
+		{At: now.Add(-2 * time.Hour), Input: 100, Read: 100},
+		{At: activeAt, Input: 500, Read: 200}, // active 30m delta: input=400, read=100 -> 20%
+		{At: now.Add(-30 * time.Minute), Input: 500, Read: 200},
+		{At: now.Add(-time.Minute), Input: 500, Read: 200},
+	}
+	if cur := cacheSnapshotFromSamples(samples, now, 30*time.Minute); cur.Rate != nil {
+		t.Fatalf("expected current window rate to be nil on zero traffic, got %+v", cur)
+	}
+	snap, ok := lastActiveCacheSnapshotFromSamples(samples, now, 30*time.Minute, 24*time.Hour)
+	if !ok || snap.Rate == nil || math.Abs(*snap.Rate-0.2) > 1e-9 || snap.Tokens != 500 || !snap.SampledAt.Equal(activeAt) {
+		t.Fatalf("unexpected decaying snapshot: ok=%v snap=%+v", ok, snap)
+	}
+	if _, ok := lastActiveCacheSnapshotFromSamples(samples, now, 30*time.Minute, time.Hour); ok {
+		t.Fatal("snapshot older than freshness window must expire")
+	}
+}
+
+func TestAssignNormalizedPrioritiesIsolatesPlatformsAndNormalizesPlatformName(t *testing.T) {
+	now := time.Now().UTC()
+	// 10 low-rate OpenAI accounts (0.04) must NOT distort Anthropic reference rate (0.80 vs 0.85) or starting band.
+	accounts := []reconcileAccount{
+		{RemoteID: 1, Rate: float(0.04), PriorityEnabled: true, Platform: "openai", CacheRate: float(0.2), CacheRateTokens: 20000, CacheRateSampledAt: &now},
+		{RemoteID: 2, Rate: float(0.04), PriorityEnabled: true, Platform: " OpenAI ", CacheRate: float(0.2), CacheRateTokens: 20000, CacheRateSampledAt: &now},
+		{RemoteID: 3, Rate: float(0.05), PriorityEnabled: true, Platform: "OPENAI", CacheRate: float(0.2), CacheRateTokens: 20000, CacheRateSampledAt: &now},
+		{RemoteID: 10, Rate: float(0.80), PriorityEnabled: true, Platform: "anthropic", CacheRate: float(0.2), CacheRateTokens: 20000, CacheRateSampledAt: &now},
+		{RemoteID: 11, Rate: float(0.84), PriorityEnabled: true, Platform: " Anthropic ", CacheRate: float(0.95), CacheRateTokens: 20000, CacheRateSampledAt: &now},
+	}
+	opts := reconcilePlanOptions{
+		Start: 1, Step: 10,
+		NormEnabled: true, RateWeight: 1.0, CacheWeight: 0.2,
+		BandThreshold: 0.05, TokenThreshold: 10000, FreshnessHours: 24,
+	}
+	buildReconcilePlanWithOptions(accounts, opts)
+	// OpenAI starts at priority 1 (band 0) for 0.04, band 1 (priority 11) for 0.05.
+	if accounts[0].Desired != 1 || accounts[1].Desired != 1 || accounts[2].Desired != 11 {
+		t.Fatalf("unexpected OpenAI priorities: %d %d %d", accounts[0].Desired, accounts[1].Desired, accounts[2].Desired)
+	}
+	// Anthropic ALSO starts at priority 1 (band 0), and strong cache (0.95 vs 0.20) on 0.84x (~5% rate diff) outranks 0.80x because refRate is ~0.82, not 0.04!
+	if accounts[4].Desired != 1 || accounts[3].Desired != 11 {
+		t.Fatalf("Anthropic reference rate was polluted by OpenAI pool: a10=%d(%s) a11=%d(%s)",
+			accounts[3].Desired, accounts[3].SuggestReason, accounts[4].Desired, accounts[4].SuggestReason)
+	}
+}
+
+func TestNormalizeSiteInputDefaultCacheWeightDependsOnMode(t *testing.T) {
+	normSite := siteInput{Name: "norm", BaseURL: "https://sub.example.com", APIKey: "k", ScoreNormalizationEnabled: true}
+	if err := normalizeSiteInput(&normSite, true); err != nil {
+		t.Fatal(err)
+	}
+	if normSite.RatePriorityWeight != 1 || math.Abs(normSite.CacheRatePriorityWeight-0.2) > 1e-9 {
+		t.Fatalf("unexpected normalized default weights: rate=%v cache=%v", normSite.RatePriorityWeight, normSite.CacheRatePriorityWeight)
+	}
+
+	legacySite := siteInput{Name: "legacy", BaseURL: "https://sub.example.com", APIKey: "k", ScoreNormalizationEnabled: false}
+	if err := normalizeSiteInput(&legacySite, true); err != nil {
+		t.Fatal(err)
+	}
+	if legacySite.RatePriorityWeight != 1 || legacySite.CacheRatePriorityWeight != 1 {
+		t.Fatalf("unexpected legacy default weights: rate=%v cache=%v", legacySite.RatePriorityWeight, legacySite.CacheRatePriorityWeight)
+	}
+}

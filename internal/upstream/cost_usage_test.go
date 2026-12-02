@@ -12,21 +12,25 @@ import (
 func TestCostUsageUsesAccountAccountingOnly(t *testing.T) {
 	ptr := func(v float64) *float64 { return &v }
 	for _, tc := range []struct {
-		name string
-		u    CostUsage
-		cost float64
-		ok   bool
+		name   string
+		u      CostUsage
+		cost   float64
+		source string
+		ok     bool
 	}{
-		{"custom cost not multiplied twice", CostUsage{AccountStatsCost: ptr(.2), TotalCost: ptr(10), AccountRateMultiplier: ptr(.04)}, .2, true},
-		{"logged multiplier", CostUsage{TotalCost: ptr(10), AccountRateMultiplier: ptr(.04)}, .4, true},
-		{"missing multiplier", CostUsage{TotalCost: ptr(10)}, 0, false},
-		{"negative cost", CostUsage{AccountStatsCost: ptr(-1)}, -1, false},
-		{"nonfinite", CostUsage{AccountStatsCost: ptr(math.Inf(1))}, math.Inf(1), false},
+		{"account_stats_cost multiplied by account_rate_multiplier", CostUsage{AccountStatsCost: ptr(.2), TotalCost: ptr(10), AccountRateMultiplier: ptr(.04)}, .008, "account_stats_cost", true},
+		{"account_stats_cost missing multiplier rejected", CostUsage{AccountStatsCost: ptr(.2), TotalCost: ptr(10)}, 0, "", false},
+		{"logged multiplier", CostUsage{TotalCost: ptr(10), AccountRateMultiplier: ptr(.04)}, .4, "logged_rate", true},
+		{"missing multiplier", CostUsage{TotalCost: ptr(10)}, 0, "", false},
+		{"missing base cost", CostUsage{AccountRateMultiplier: ptr(.04)}, 0, "", false},
+		{"negative cost", CostUsage{AccountStatsCost: ptr(-1), AccountRateMultiplier: ptr(.04)}, 0, "", false},
+		{"negative multiplier", CostUsage{AccountStatsCost: ptr(.2), AccountRateMultiplier: ptr(-.04)}, 0, "", false},
+		{"nonfinite", CostUsage{AccountStatsCost: ptr(math.Inf(1)), AccountRateMultiplier: ptr(.04)}, 0, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cost, _, ok := tc.u.AccountCost()
-			if ok != tc.ok || (ok && math.Abs(cost-tc.cost) > 1e-9) {
-				t.Fatalf("cost=%v ok=%v", cost, ok)
+			cost, source, ok := tc.u.AccountCost()
+			if ok != tc.ok || (ok && (math.Abs(cost-tc.cost) > 1e-9 || source != tc.source)) {
+				t.Fatalf("cost=%v source=%q ok=%v", cost, source, ok)
 			}
 		})
 	}

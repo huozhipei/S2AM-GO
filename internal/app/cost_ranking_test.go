@@ -79,3 +79,62 @@ func TestCostStratumSeparatesWorkloads(t *testing.T) {
 		}
 	}
 }
+
+func TestCostRankingPrunesOutliersWithoutFreezingComparablePeers(t *testing.T) {
+	now := time.Now().UTC()
+	p := RankingPolicy{CostEnabled: true}
+	p.defaults()
+
+	for _, outlierKind := range []string{"disjoint_model", "low_coverage", "zero_cost"} {
+		t.Run(outlierKind, func(t *testing.T) {
+			for _, perm := range [][]int{{0, 1, 2}, {2, 0, 1}, {1, 2, 0}} {
+				cheap := reconcileAccount{
+					RemoteID: 10, Priority: 8, Rate: float(.04), PriorityEnabled: true, Platform: "openai",
+					CostSnapshot: CostSnapshot{Coverage: "ok", SampledAt: &now, Requests: 50, InputTokens: 500000, Tokens: 500000, Cost: 0.5, Strata: map[string]CostStratum{"main": {Requests: 50, Tokens: 500000, Cost: 0.5}}},
+				}
+				expensive := reconcileAccount{
+					RemoteID: 20, Priority: 8, Rate: float(.08), PriorityEnabled: true, Platform: " OpenAI ",
+					CostSnapshot: CostSnapshot{Coverage: "ok", SampledAt: &now, Requests: 50, InputTokens: 500000, Tokens: 500000, Cost: 1.0, Strata: map[string]CostStratum{"main": {Requests: 50, Tokens: 500000, Cost: 1.0}}},
+				}
+				outlier := reconcileAccount{
+					RemoteID: 30, Priority: 9, Rate: float(.05), PriorityEnabled: true, Platform: "OPENAI",
+					CostSnapshot: CostSnapshot{Coverage: "ok", SampledAt: &now, Requests: 50, InputTokens: 500000, Tokens: 500000, Cost: 0.6, Strata: map[string]CostStratum{"other": {Requests: 50, Tokens: 500000, Cost: 0.6}}},
+				}
+				switch outlierKind {
+				case "low_coverage":
+					outlier.CostSnapshot = CostSnapshot{
+						Coverage: "ok", SampledAt: &now, Requests: 50, InputTokens: 1000000, Tokens: 1000000, Cost: 1.0,
+						Strata: map[string]CostStratum{
+							"main":  {Requests: 10, Tokens: 200000, Cost: 0.2},
+							"other": {Requests: 40, Tokens: 800000, Cost: 0.8},
+						},
+					}
+				case "zero_cost":
+					outlier.CostSnapshot = CostSnapshot{
+						Coverage: "ok", SampledAt: &now, Requests: 50, InputTokens: 500000, Tokens: 500000, Cost: 0,
+						Strata: map[string]CostStratum{"main": {Requests: 50, Tokens: 500000, Cost: 0}},
+					}
+				}
+				base := []reconcileAccount{cheap, expensive, outlier}
+				accounts := []reconcileAccount{base[perm[0]], base[perm[1]], base[perm[2]]}
+				buildReconcilePlanWithOptions(accounts, reconcilePlanOptions{Start: 1, Step: 1, NormEnabled: true, Policy: p})
+				for _, acc := range accounts {
+					switch acc.RemoteID {
+					case 10:
+						if acc.CostBlocked || acc.Desired != 1 {
+							t.Fatalf("perm=%v cheap peer blocked: %+v", perm, acc)
+						}
+					case 20:
+						if acc.CostBlocked || acc.Desired != 2 {
+							t.Fatalf("perm=%v expensive peer blocked: %+v", perm, acc)
+						}
+					case 30:
+						if !acc.CostBlocked || acc.Desired != 9 {
+							t.Fatalf("perm=%v outlier was not held at priority 9: %+v", perm, acc)
+						}
+					}
+				}
+			}
+		})
+	}
+}

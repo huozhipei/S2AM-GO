@@ -29,18 +29,33 @@ type CostUsage struct {
 }
 
 // AccountCost is the upstream's account-side accounting estimate, never user actual_cost.
+// In Sub2API, both account_stats_cost and total_cost are pre-multiplier base costs;
+// account-billed cost is COALESCE(account_stats_cost, total_cost) * account_rate_multiplier.
 func (u CostUsage) AccountCost() (float64, string, bool) {
-	if u.AccountStatsCost != nil {
-		v := *u.AccountStatsCost
-		return v, "account_stats_cost", !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
-	}
 	// Missing multiplier is historical/unknown data. Do not guess today's multiplier.
-	if u.TotalCost == nil || u.AccountRateMultiplier == nil {
+	if u.AccountRateMultiplier == nil {
 		return 0, "", false
 	}
-	r, c := *u.AccountRateMultiplier, *u.TotalCost
-	v := r * c
-	return v, "logged_rate", !math.IsNaN(v) && !math.IsInf(v, 0) && r >= 0 && c >= 0
+	r := *u.AccountRateMultiplier
+	if math.IsNaN(r) || math.IsInf(r, 0) || r < 0 {
+		return 0, "", false
+	}
+	var base float64
+	var source string
+	if u.AccountStatsCost != nil {
+		base = *u.AccountStatsCost
+		source = "account_stats_cost"
+	} else if u.TotalCost != nil {
+		base = *u.TotalCost
+		source = "logged_rate"
+	} else {
+		return 0, "", false
+	}
+	if math.IsNaN(base) || math.IsInf(base, 0) || base < 0 {
+		return 0, "", false
+	}
+	v := r * base
+	return v, source, !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
 // AccountCostUsage retrieves a bounded, descending snapshot. Date filters are day-only

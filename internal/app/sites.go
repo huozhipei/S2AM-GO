@@ -66,7 +66,11 @@ func normalizeSiteInput(input *siteInput, creating bool) error {
 	}
 	if input.RatePriorityWeight == 0 && input.CacheRatePriorityWeight == 0 {
 		input.RatePriorityWeight = 1
-		input.CacheRatePriorityWeight = 1
+		if input.ScoreNormalizationEnabled {
+			input.CacheRatePriorityWeight = defaultNormalizedCachePriorityWeight
+		} else {
+			input.CacheRatePriorityWeight = 1
+		}
 	}
 	if input.InventoryIntervalSeconds < 30 || input.InventoryIntervalSeconds > 86400 {
 		return &apiError{Status: http.StatusBadRequest, Code: "INVALID_INTERVAL", Message: "库存同步间隔必须为 30 到 86400 秒"}

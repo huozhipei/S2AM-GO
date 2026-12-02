@@ -94,11 +94,11 @@ func TestCostAndTrialIntegration(t *testing.T) {
 		addAccount(t, remote, priorities[remote])
 		mu.Lock()
 		for i := 0; i < 30; i++ {
-			cost := .01
+			rate := .04
 			if remote == 3241 {
-				cost = .02
+				rate = .08
 			}
-			usage[remote] = append(usage[remote], upstream.CostUsage{ID: int64(i + 1), AccountID: remote, Model: "model", InputTokens: 10000, OutputTokens: 100, AccountStatsCost: float(cost), CreatedAt: time.Now().UTC().Add(-time.Duration(i+1) * time.Second)})
+			usage[remote] = append(usage[remote], upstream.CostUsage{ID: int64(i + 1), AccountID: remote, Model: "model", InputTokens: 10000, OutputTokens: 100, AccountStatsCost: float(.25), AccountRateMultiplier: float(rate), CreatedAt: time.Now().UTC().Add(-time.Duration(i+1) * time.Second)})
 		}
 		mu.Unlock()
 	}

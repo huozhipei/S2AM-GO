@@ -759,7 +759,7 @@ function BulkAccountSettingsModal({ accounts, open, onClose, onSaved }: {
           onApply={(checked) => setSection("priority", checked)}
         >
           <div className="setting-inline"><span>启用全局优先级排序</span><Switch checked={values.priority_enabled} onChange={(checked) => update("priority_enabled", checked)} label="启用全局优先级排序" /></div>
-          <div className="source-summary"><SlidersHorizontal size={16} /><span>按站点规则排序：低倍率优先，可叠加近期缓存率权重</span></div>
+          <div className="source-summary"><SlidersHorizontal size={16} /><span>按站点规则排序：综合评分与成本排序按平台独立编排档位</span></div>
         </BulkAutomationSection>
 
         <BulkAutomationSection
@@ -1136,7 +1136,7 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
             checked={values.priority_enabled}
             onChange={(checked) => update("priority_enabled", checked)}
           >
-            <div className="source-summary"><SlidersHorizontal size={16} /><span>按站点规则写回优先级：低倍率优先，可叠加近期缓存率权重</span></div>
+            <div className="source-summary"><SlidersHorizontal size={16} /><span>按站点规则写回优先级：综合评分与成本排序按平台独立编排档位</span></div>
           </AutomationSection>
 
           <AutomationSection
@@ -1155,6 +1155,7 @@ function AccountSettingsModal({ account, onClose, onSaved }: AccountSettingsModa
               </Field>
               <Field label="保护优先级" hint="0 至 1000000"><NumberInput value={values.guard_priority} min={0} max={1_000_000} onChange={(value) => update("guard_priority", value)} /></Field>
             </div>
+            <p className="field-hint">保护仅后置优先级，高优账号耗尽时仍可能被兜底选中；严格防倒挂请在 Sub2API 分组开启原生利润控制，且启用 OpenAI 高级调度器时避免设置极大数值以免稀释正常档位差距。</p>
           </AutomationSection>
         </form>
       ) : null}

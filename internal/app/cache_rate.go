@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,16 +14,22 @@ import (
 )
 
 const (
-	defaultCacheRateWindowSeconds = 3600
-	minCacheRateWindowSeconds     = 300
-	maxCacheRateWindowSeconds     = 86400
-	maxPriorityWeight             = 100
-	cacheSampleInterval           = 60 * time.Second
-	cacheSampleMinGap             = 20 * time.Second
-	cacheSampleConcurrency        = 8
-	cacheSampleTimeout            = 15 * time.Second
-	cacheSampleLookbackFactor     = 2
+	defaultCacheRateWindowSeconds        = 3600
+	minCacheRateWindowSeconds            = 300
+	maxCacheRateWindowSeconds            = 86400
+	maxPriorityWeight                    = 100
+	defaultNormalizedCachePriorityWeight = 0.2
+	cacheSampleInterval                  = 60 * time.Second
+	cacheSampleMinGap                    = 20 * time.Second
+	cacheSampleConcurrency               = 8
+	cacheSampleTimeout                   = 15 * time.Second
+	cacheSampleLookbackFactor            = 2
+	cacheSampleRetention                 = 48 * time.Hour
 )
+
+func normalizePlatformKey(platform string) string {
+	return strings.ToLower(strings.TrimSpace(platform))
+}
 
 type reconcilePlanOptions struct {
 	Policy         RankingPolicy
@@ -152,88 +159,121 @@ func assignNormalizedPriorities(sortable []*reconcileAccount, start, step int, o
 		return
 	}
 
-	// 1. 参考倍率
-	var refRate float64
-	if opts.ReferenceRate != nil && *opts.ReferenceRate > 0 {
-		refRate = *opts.ReferenceRate
-	} else {
-		rates := make([]float64, 0, len(sortable))
-		for _, a := range sortable {
-			if a.Rate != nil && isFinite(*a.Rate) && *a.Rate > 0 {
-				rates = append(rates, *a.Rate)
-			}
-		}
-		if len(rates) == 0 {
-			// 无法计算参考倍率，回退到原有加权逻辑
-			assignWeightedPriorities(sortable, start, step, opts.RateWeight, opts.CacheWeight)
-			return
-		}
-		refRate = medianFloat64(rates)
-	}
-	if refRate <= 0 {
-		assignWeightedPriorities(sortable, start, step, opts.RateWeight, opts.CacheWeight)
-		return
-	}
-
-	// 2. 同平台缓存率基线（同平台中位数，不足3个扩展到全站点）
+	// 1. 同平台缓存率基线（同平台中位数，不足 3 个扩展到全站点；平台名忽略大小写与首尾空白）
 	platformRates := make(map[string][]float64)
 	allRates := make([]float64, 0, len(sortable))
 	for _, a := range sortable {
 		if a.CacheRate != nil && isFinite(*a.CacheRate) && a.CacheRateTokens >= opts.TokenThreshold/4 {
-			platformRates[a.Platform] = append(platformRates[a.Platform], *a.CacheRate)
-			allRates = append(allRates, *a.CacheRate)
+			key := normalizePlatformKey(a.Platform)
+			platformRates[key] = append(platformRates[key], clampUnit(*a.CacheRate))
+			allRates = append(allRates, clampUnit(*a.CacheRate))
 		}
 	}
 	globalBaseline := 0.5
 	if len(allRates) > 0 {
 		globalBaseline = medianFloat64(allRates)
 	}
-	platformBaseline := func(platform string) float64 {
-		rates := platformRates[platform]
+	platformBaseline := func(platformKey string) float64 {
+		rates := platformRates[platformKey]
 		if len(rates) >= 3 {
 			return medianFloat64(rates)
 		}
 		return globalBaseline
 	}
 
-	// 3. 对每账号计算置信度和有效缓存率，然后得出评分
+	// 2. 按平台独立计算参考倍率并从起始优先级独立编排档位，避免不同平台倍率量级互相稀释或串档
+	platformGroups := make(map[string][]*reconcileAccount)
+	platformKeys := make([]string, 0)
+	for _, a := range sortable {
+		key := normalizePlatformKey(a.Platform)
+		if _, exists := platformGroups[key]; !exists {
+			platformKeys = append(platformKeys, key)
+		}
+		platformGroups[key] = append(platformGroups[key], a)
+	}
+	sort.Strings(platformKeys)
+
 	now := time.Now().UTC()
+	for _, key := range platformKeys {
+		assignNormalizedPlatformGroup(platformGroups[key], start, step, opts, platformBaseline(key), now)
+	}
+}
+
+func assignNormalizedPlatformGroup(group []*reconcileAccount, start, step int, opts reconcilePlanOptions, baseline float64, now time.Time) {
+	if len(group) == 0 {
+		return
+	}
+
+	var refRate float64
+	if opts.ReferenceRate != nil && isFinite(*opts.ReferenceRate) && *opts.ReferenceRate > 0 {
+		refRate = *opts.ReferenceRate
+	} else {
+		rates := make([]float64, 0, len(group))
+		for _, a := range group {
+			if a.Rate != nil && isFinite(*a.Rate) && *a.Rate > 0 {
+				rates = append(rates, *a.Rate)
+			}
+		}
+		if len(rates) > 0 {
+			refRate = medianFloat64(rates)
+		}
+	}
+	if refRate <= 0 {
+		// 无法计算正参考倍率（如全为 0 倍率）时回退加权逻辑，并同步填充档位供防抖与观察模式使用
+		assignWeightedPriorities(group, start, step, opts.RateWeight, opts.CacheWeight)
+		for _, a := range group {
+			band := 0
+			if step > 0 && a.Desired >= start {
+				band = (a.Desired - start) / step
+			}
+			a.Scored = true
+			a.SuggestBand = band
+			a.SuggestReason = fmt.Sprintf("rate=%.4f/ref=fallback band=%d", *a.Rate, band)
+		}
+		return
+	}
+
 	type scored struct {
 		account *reconcileAccount
 		score   float64
 	}
-	items := make([]scored, 0, len(sortable))
-	for _, a := range sortable {
-		// token 置信度
-		tokenConf := 0.0
-		if opts.TokenThreshold > 0 {
-			tokenConf = math.Min(float64(a.CacheRateTokens)/float64(opts.TokenThreshold), 1.0)
-		}
-		// 新鲜度置信度
-		freshnessConf := 0.0
-		if a.CacheRateSampledAt != nil && opts.FreshnessHours > 0 {
-			hoursSince := now.Sub(*a.CacheRateSampledAt).Hours()
-			freshnessConf = math.Max(1-hoursSince/opts.FreshnessHours, 0)
-		}
-		confidence := math.Min(tokenConf, freshnessConf)
-
-		baseline := platformBaseline(a.Platform)
+	items := make([]scored, 0, len(group))
+	for _, a := range group {
+		confidence := 0.0
 		observedCache := baseline
 		if a.CacheRate != nil && isFinite(*a.CacheRate) {
 			observedCache = clampUnit(*a.CacheRate)
+			tokenConf := 0.0
+			if opts.TokenThreshold <= 0 {
+				if a.CacheRateTokens > 0 {
+					tokenConf = 1.0
+				}
+			} else {
+				tokenConf = math.Min(float64(a.CacheRateTokens)/float64(opts.TokenThreshold), 1.0)
+			}
+			freshnessConf := 0.0
+			if a.CacheRateSampledAt != nil {
+				if opts.FreshnessHours <= 0 {
+					freshnessConf = 1.0
+				} else {
+					hoursSince := now.Sub(*a.CacheRateSampledAt).Hours()
+					freshnessConf = math.Max(1-hoursSince/opts.FreshnessHours, 0)
+				}
+			}
+			confidence = math.Min(tokenConf, freshnessConf)
 		}
 		effectiveCache := confidence*observedCache + (1-confidence)*baseline
 
 		normalizedRate := *a.Rate / refRate
 		score := opts.RateWeight*normalizedRate + opts.CacheWeight*(1-effectiveCache)
 
+		a.Scored = true
 		a.Score = score
 		a.SuggestReason = fmt.Sprintf("rate=%.4f/ref=%.4f norm=%.4f cache=%.4f(conf=%.2f)", *a.Rate, refRate, normalizedRate, effectiveCache, confidence)
 
 		items = append(items, scored{account: a, score: score})
 	}
 
-	// 4. 排序
 	sort.SliceStable(items, func(i, j int) bool {
 		// 阈值仅用于排序后的分档，不能参与比较，否则会破坏传递性。
 		if items[i].score == items[j].score {
@@ -242,7 +282,6 @@ func assignNormalizedPriorities(sortable []*reconcileAccount, start, step int, o
 		return items[i].score < items[j].score
 	})
 
-	// 5. 分档：score 差超过 BandThreshold 才换档
 	band := 0
 	prevScore := items[0].score
 	for idx, item := range items {
@@ -439,4 +478,101 @@ func cacheSnapshotFromSamples(samples []cacheSample, now time.Time, window time.
 		snapshot.Tokens = tokens
 	}
 	return snapshot
+}
+
+// lastActiveCacheSnapshotFromSamples 在当前统计窗口无新增流量时，定位最近一次真实发生
+// token 变动的采样时刻并还原当时的窗口缓存率，使低档位闲置账号按新鲜度平滑衰减，
+// 避免窗口一过立刻“失忆”回弹到基线而反超正在承接流量的正常账号。
+func lastActiveCacheSnapshotFromSamples(samples []cacheSample, now time.Time, window, maxAge time.Duration) (cacheRateSnapshot, bool) {
+	if len(samples) == 0 || window <= 0 {
+		return cacheRateSnapshot{}, false
+	}
+	sorted := append([]cacheSample(nil), samples...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].At.Before(sorted[j].At) })
+
+	lastActiveIdx := -1
+	for i := len(sorted) - 1; i >= 0; i-- {
+		cur := sorted[i]
+		curTotal := max64(cur.Input, 0) + max64(cur.Creation, 0) + max64(cur.Read, 0)
+		if i == 0 {
+			if curTotal > 0 {
+				lastActiveIdx = 0
+			}
+			break
+		}
+		prev := sorted[i-1]
+		increased := cur.Input > prev.Input || cur.Creation > prev.Creation || cur.Read > prev.Read
+		resetWithTraffic := (cur.Input < prev.Input || cur.Creation < prev.Creation || cur.Read < prev.Read) && curTotal > 0
+		if increased || resetWithTraffic {
+			lastActiveIdx = i
+			break
+		}
+	}
+	if lastActiveIdx < 0 {
+		return cacheRateSnapshot{}, false
+	}
+	activeAt := sorted[lastActiveIdx].At
+	if maxAge > 0 && now.Sub(activeAt) > maxAge {
+		return cacheRateSnapshot{}, false
+	}
+	rate, tokens, ok := cacheRateFromSamples(sorted[:lastActiveIdx+1], activeAt, window)
+	if !ok {
+		return cacheRateSnapshot{}, false
+	}
+	return cacheRateSnapshot{Rate: &rate, Tokens: tokens, SampledAt: activeAt}, true
+}
+
+func (a *App) applyDecayingCacheRates(ctx context.Context, siteID string, accounts []reconcileAccount, window time.Duration, freshnessHours float64, now time.Time) {
+	if window <= 0 || freshnessHours <= 0 || len(accounts) == 0 {
+		return
+	}
+	missingIdx := make(map[string]int)
+	accountIDs := make([]string, 0)
+	for i := range accounts {
+		if accounts[i].PriorityEnabled && accounts[i].CacheRate == nil && accounts[i].ID != "" {
+			missingIdx[accounts[i].ID] = i
+			accountIDs = append(accountIDs, accounts[i].ID)
+		}
+	}
+	if len(accountIDs) == 0 {
+		return
+	}
+	maxAge := time.Duration(freshnessHours * float64(time.Hour))
+	if maxAge > cacheSampleRetention {
+		maxAge = cacheSampleRetention
+	}
+	lookback := maxAge + window
+	rows, err := a.db.Query(ctx, `
+		SELECT account_id::text,sampled_at,input_tokens,cache_creation_tokens,cache_read_tokens
+		FROM account_cache_samples
+		WHERE site_id=$1 AND account_id=ANY($2::uuid[]) AND sampled_at>=$3
+		ORDER BY account_id,sampled_at`, siteID, accountIDs, now.Add(-lookback))
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	grouped := make(map[string][]cacheSample, len(accountIDs))
+	for rows.Next() {
+		var s cacheSample
+		if err := rows.Scan(&s.AccountID, &s.At, &s.Input, &s.Creation, &s.Read); err != nil {
+			return
+		}
+		grouped[s.AccountID] = append(grouped[s.AccountID], s)
+	}
+	if rows.Err() != nil {
+		return
+	}
+	for id, samples := range grouped {
+		idx, ok := missingIdx[id]
+		if !ok {
+			continue
+		}
+		if snap, valid := lastActiveCacheSnapshotFromSamples(samples, now, window, maxAge); valid && snap.Rate != nil {
+			rate := *snap.Rate
+			sampledAt := snap.SampledAt
+			accounts[idx].CacheRate = &rate
+			accounts[idx].CacheRateTokens = snap.Tokens
+			accounts[idx].CacheRateSampledAt = &sampledAt
+		}
+	}
 }

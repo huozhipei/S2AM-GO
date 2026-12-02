@@ -350,16 +350,25 @@ export function SitesPage() {
               <Field label="倍率权重" hint="0 至 100，越大越偏向低倍率">
                 <NumberInput value={editor.values.rate_priority_weight} min={0} max={100} step="any" onChange={(value) => setEditor({ ...editor, values: { ...editor.values, rate_priority_weight: value } })} />
               </Field>
-              <Field label="缓存率权重" hint="0 至 100，越大越偏向高缓存率">
+              <Field label="缓存率权重" hint={editor.values.score_normalization_enabled ? "0 至 100，综合评分建议 0.2（倍率权重为 1 时）" : "0 至 100，越大越偏向高缓存率"}>
                 <NumberInput value={editor.values.cache_rate_priority_weight} min={0} max={100} step="any" onChange={(value) => setEditor({ ...editor, values: { ...editor.values, cache_rate_priority_weight: value } })} />
               </Field>
             </div>
 
             <div className="form-divider"><SlidersHorizontal size={15} aria-hidden="true" /><span>综合评分（1a）</span></div>
             <div className="setting-inline">
-              <span>启用归一化综合评分（参考倍率 + 可信缓存率）</span>
+              <span>启用归一化综合评分（按平台独立参考倍率 + 可信缓存率）</span>
               <Switch checked={editor.values.score_normalization_enabled}
-                onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, score_normalization_enabled: checked } })}
+                onChange={(checked) => setEditor({
+                  ...editor,
+                  values: {
+                    ...editor.values,
+                    score_normalization_enabled: checked,
+                    cache_rate_priority_weight: checked && !editor.values.score_normalization_enabled && !editor.values.cache_rate_priority_enabled && editor.values.rate_priority_weight === 1 && editor.values.cache_rate_priority_weight === 1
+                      ? 0.2
+                      : editor.values.cache_rate_priority_weight,
+                  },
+                })}
                 label="启用综合评分" />
             </div>
             {editor.values.score_normalization_enabled ? (
@@ -404,9 +413,19 @@ export function SitesPage() {
             <div className="form-divider"><SlidersHorizontal size={15} aria-hidden="true" /><span>账号成本排序</span></div>
             <div className="setting-inline"><span>按可比较的账号账面成本排序</span><Switch
               checked={editor.values.ranking_policy.cost_enabled}
-              onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, score_normalization_enabled: checked || editor.values.score_normalization_enabled, ranking_policy: { ...editor.values.ranking_policy, cost_enabled: checked } } })}
+              onChange={(checked) => setEditor({
+                ...editor,
+                values: {
+                  ...editor.values,
+                  score_normalization_enabled: checked || editor.values.score_normalization_enabled,
+                  cache_rate_priority_weight: checked && !editor.values.score_normalization_enabled && !editor.values.cache_rate_priority_enabled && editor.values.rate_priority_weight === 1 && editor.values.cache_rate_priority_weight === 1
+                    ? 0.2
+                    : editor.values.cache_rate_priority_weight,
+                  ranking_policy: { ...editor.values.ranking_policy, cost_enabled: checked },
+                },
+              })}
               label="启用成本排序" /></div>
-            <p className="field-hint">按相同模型、服务等级、请求规模与输出占比构建共同成本篮子。使用账号统计费用，不使用用户扣费；这是账面成本，未与源站账单核对。启用后替代倍率和缓存加权，样本不足时保留当前优先级。</p>
+            <p className="field-hint">按相同模型、服务等级、请求规模与输出占比构建共同成本篮子，计算 COALESCE(account_stats_cost, total_cost) × account_rate_multiplier。缺乏共同样本或零成本的离群账号仅单独保留原优先级，不会阻塞同平台其余账号排序。</p>
             <div className="form-grid two">
               <Field label="成本统计窗口（秒）" hint="300 至 86400">
                 <NumberInput value={editor.values.ranking_policy.window_seconds} min={300} max={86400} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, ranking_policy: { ...editor.values.ranking_policy, window_seconds: value } } })} />
@@ -426,7 +445,17 @@ export function SitesPage() {
             </div>
             <div className="form-divider"><SlidersHorizontal size={15} aria-hidden="true" /><span>低样本账号限时试用</span></div>
             <div className="setting-inline"><span>自动安排健康账号试用</span><Switch checked={editor.values.ranking_policy.trial_enabled}
-              onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, score_normalization_enabled: checked || editor.values.score_normalization_enabled, ranking_policy: { ...editor.values.ranking_policy, trial_enabled: checked } } })}
+              onChange={(checked) => setEditor({
+                ...editor,
+                values: {
+                  ...editor.values,
+                  score_normalization_enabled: checked || editor.values.score_normalization_enabled,
+                  cache_rate_priority_weight: checked && !editor.values.score_normalization_enabled && !editor.values.cache_rate_priority_enabled && editor.values.rate_priority_weight === 1 && editor.values.cache_rate_priority_weight === 1
+                    ? 0.2
+                    : editor.values.cache_rate_priority_weight,
+                  ranking_policy: { ...editor.values.ranking_policy, trial_enabled: checked },
+                },
+              })}
               label="启用限时试用" /></div>
             <p className="field-hint">每站点同时最多试用一个低样本账号，将其临时优先级设为0，结束后恢复。仅限测活正常、开启自动排序且未启用分组保护的账号，每账号最多一次。观察模式不启动试用。配置的试用时长与间隔之比不超过5%，不保证5%的请求流量；会话粘性和上游调度仍然有效。</p>
             <p className="field-hint">费用阈值是按采样检查的停止条件，不是硬预算；在途请求可能继续计费。服务停机或上游不可达会延迟恢复，重启后会继续恢复。</p>
