@@ -25,23 +25,20 @@ const (
 )
 
 type reconcilePlanOptions struct {
-	Start        int
-	Step         int
-	CacheEnabled bool
-	RateWeight   float64
-	CacheWeight  float64
-	NormEnabled      bool
-	ReferenceRate    *float64
-	BandThreshold    float64
-	DebounceCount    int
-	MinHoldSeconds   int
-	TokenThreshold   int64
-	FreshnessHours   float64
-	ObserveMode      bool
-	ErrorEnabled         bool
-	ErrorWeight          float64
-	ErrorCoverage        string
-	ErrorRequestThreshold int
+	Policy         RankingPolicy
+	Start          int
+	Step           int
+	CacheEnabled   bool
+	RateWeight     float64
+	CacheWeight    float64
+	NormEnabled    bool
+	ReferenceRate  *float64
+	BandThreshold  float64
+	DebounceCount  int
+	MinHoldSeconds int
+	TokenThreshold int64
+	FreshnessHours float64
+	ObserveMode    bool
 }
 
 type cacheSample struct {
@@ -121,7 +118,7 @@ func assignWeightedPriorities(sortable []*reconcileAccount, start, step int, rat
 		scoredAccounts = append(scoredAccounts, scored{account: account, score: score})
 	}
 	sort.SliceStable(scoredAccounts, func(i, j int) bool {
-		if math.Abs(scoredAccounts[i].score-scoredAccounts[j].score) <= 1e-9 {
+		if scoredAccounts[i].score == scoredAccounts[j].score {
 			return scoredAccounts[i].account.RemoteID < scoredAccounts[j].account.RemoteID
 		}
 		return scoredAccounts[i].score < scoredAccounts[j].score
@@ -230,49 +227,19 @@ func assignNormalizedPriorities(sortable []*reconcileAccount, start, step int, o
 		normalizedRate := *a.Rate / refRate
 		score := opts.RateWeight*normalizedRate + opts.CacheWeight*(1-effectiveCache)
 
-		// 错误率维度
-		if opts.ErrorEnabled && opts.ErrorCoverage != "unavailable" && opts.ErrorWeight > 0 {
-			// 样本量因子
-			requestConf := 0.0
-			if opts.ErrorRequestThreshold > 0 && a.ErrorRateRequests >= opts.ErrorRequestThreshold {
-				requestConf = 1.0
-			} else if opts.ErrorRequestThreshold > 0 && a.ErrorRateRequests > 0 {
-				requestConf = float64(a.ErrorRateRequests) / float64(opts.ErrorRequestThreshold)
-			}
-			// 新鲜度因子（与缓存率对称）
-			errorFreshnessConf := 0.0
-			if a.ErrorRateSampledAt != nil && opts.FreshnessHours > 0 {
-				hoursSince := now.Sub(*a.ErrorRateSampledAt).Hours()
-				errorFreshnessConf = math.Max(1-hoursSince/opts.FreshnessHours, 0)
-			}
-			errorConf := math.Min(requestConf, errorFreshnessConf)
-			if opts.ErrorCoverage == "partial" {
-				errorConf *= 0.5
-			}
-			errorBaseline := 0.0 // 中性：没有误差就不惩罚
-			observedError := errorBaseline
-			if a.ErrorRate != nil && isFinite(*a.ErrorRate) {
-				observedError = clampUnit(*a.ErrorRate)
-			}
-			effectiveError := errorConf*observedError + (1-errorConf)*errorBaseline
-			score += opts.ErrorWeight * effectiveError
-			a.Score = score
-			a.SuggestReason = fmt.Sprintf("rate=%.4f/ref=%.4f norm=%.4f cache=%.4f(conf=%.2f)", *a.Rate, refRate, normalizedRate, effectiveCache, confidence)
-			a.SuggestReason += fmt.Sprintf(" err=%.4f(conf=%.2f)", effectiveError, errorConf)
-		} else {
-			a.Score = score
-			a.SuggestReason = fmt.Sprintf("rate=%.4f/ref=%.4f norm=%.4f cache=%.4f(conf=%.2f)", *a.Rate, refRate, normalizedRate, effectiveCache, confidence)
-		}
+		a.Score = score
+		a.SuggestReason = fmt.Sprintf("rate=%.4f/ref=%.4f norm=%.4f cache=%.4f(conf=%.2f)", *a.Rate, refRate, normalizedRate, effectiveCache, confidence)
+
 		items = append(items, scored{account: a, score: score})
 	}
 
 	// 4. 排序
 	sort.SliceStable(items, func(i, j int) bool {
-		diff := items[i].score - items[j].score
-		if math.Abs(diff) <= opts.BandThreshold {
+		// 阈值仅用于排序后的分档，不能参与比较，否则会破坏传递性。
+		if items[i].score == items[j].score {
 			return items[i].account.RemoteID < items[j].account.RemoteID
 		}
-		return diff < 0
+		return items[i].score < items[j].score
 	})
 
 	// 5. 分档：score 差超过 BandThreshold 才换档
@@ -414,7 +381,7 @@ func (a *App) sampleCacheRates(ctx context.Context, siteID, ownerFilter, account
 	for _, target := range targets {
 		snapshot, ok := snapshots[target.ID]
 		if !ok {
-			if _, err := a.db.Exec(ctx, `UPDATE upstream_accounts SET cache_rate=NULL,cache_rate_tokens=0,cache_rate_sampled_at=$2,updated_at=now() WHERE id=$1`, target.ID, now); err != nil {
+			if _, err := a.db.Exec(ctx, `UPDATE upstream_accounts SET cache_rate=NULL,cache_rate_tokens=0,cache_rate_sampled_at=NULL,updated_at=now() WHERE id=$1`, target.ID); err != nil {
 				return err
 			}
 			continue
@@ -454,12 +421,22 @@ func (a *App) computeSiteCacheRates(ctx context.Context, siteID string, window t
 	}
 	result := make(map[string]cacheRateSnapshot, len(grouped))
 	for accountID, samples := range grouped {
-		rate, tokens, ok := cacheRateFromSamples(samples, now, window)
-		if !ok {
-			continue
-		}
-		value := rate
-		result[accountID] = cacheRateSnapshot{Rate: &value, Tokens: tokens, SampledAt: now}
+		result[accountID] = cacheSnapshotFromSamples(samples, now, window)
 	}
 	return result, nil
+}
+
+// cacheSnapshotFromSamples 保留真实样本时间；重算或采样失败不能刷新旧数据的新鲜度。
+func cacheSnapshotFromSamples(samples []cacheSample, now time.Time, window time.Duration) cacheRateSnapshot {
+	var snapshot cacheRateSnapshot
+	for _, sample := range samples {
+		if sample.At.After(snapshot.SampledAt) {
+			snapshot.SampledAt = sample.At
+		}
+	}
+	if rate, tokens, ok := cacheRateFromSamples(samples, now, window); ok {
+		snapshot.Rate = &rate
+		snapshot.Tokens = tokens
+	}
+	return snapshot
 }

@@ -16,7 +16,7 @@ import {
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api, errorMessage, json } from "../api";
 import { formatDate } from "../lib";
-import type { Site, SiteInput } from "../types";
+import type { ReconcileResult, Site, SiteInput } from "../types";
 import {
   Badge,
   Button,
@@ -35,6 +35,7 @@ import {
 } from "../components/ui";
 
 const newSite: SiteInput = {
+  ranking_policy: { cost_enabled: false, window_seconds: 1800, min_requests: 20, min_tokens: 100000, relative_band: 0.02, page_budget: 20, trial_enabled: false, trial_seconds: 60, trial_interval_seconds: 1200, trial_cost_limit: 0.1 },
   name: "",
   base_url: "",
   api_key: "",
@@ -55,15 +56,11 @@ const newSite: SiteInput = {
   score_token_threshold: 10000,
   score_freshness_hours: 24,
   score_observe_mode: true,
-  error_dimension_enabled: false,
-  error_priority_weight: 0.5,
-  error_window_seconds: 3600,
-  error_page_budget: 20,
-  error_request_threshold: 20,
 };
 
 function fromSite(site: Site): SiteInput {
   return {
+    ranking_policy: site.ranking_policy ?? { ...newSite.ranking_policy },
     name: site.name,
     base_url: site.base_url,
     api_key: "",
@@ -84,11 +81,6 @@ function fromSite(site: Site): SiteInput {
     score_token_threshold: site.score_token_threshold,
     score_freshness_hours: site.score_freshness_hours,
     score_observe_mode: site.score_observe_mode,
-    error_dimension_enabled: site.error_dimension_enabled,
-    error_priority_weight: site.error_priority_weight,
-    error_window_seconds: site.error_window_seconds,
-    error_page_budget: site.error_page_budget,
-    error_request_threshold: site.error_request_threshold,
   };
 }
 
@@ -155,8 +147,11 @@ export function SitesPage() {
         setSites((current) => current?.map((item) => item.id === updated.id ? updated : item) ?? null);
         toast("缓存率采样完成", "success");
       } else {
-        const reconciled = result as unknown as { evaluated: number; changed: number; failed: number };
-        toast(`排序完成：检查 ${reconciled.evaluated} 个，更新 ${reconciled.changed} 个${reconciled.failed ? `，失败 ${reconciled.failed} 个` : ""}`, reconciled.failed ? "info" : "success");
+        const reconciled = result as unknown as ReconcileResult;
+        const summary = reconciled.observe_mode
+          ? `观察完成：检查 ${reconciled.evaluated} 个，${reconciled.suggested} 个建议优先级与当前不同，未回写优先级`
+          : `排序完成：检查 ${reconciled.evaluated} 个，更新 ${reconciled.changed} 个`;
+        toast(`${summary}${reconciled.failed ? `，失败 ${reconciled.failed} 个` : ""}`, reconciled.failed ? "info" : "success");
         await load();
       }
     } catch (cause) {
@@ -278,6 +273,8 @@ export function SitesPage() {
                   ) : null}
                 </div>
 
+                {(site.ranking_policy?.cost_enabled || site.ranking_policy?.trial_enabled) ? <div className="site-metrics"><div><span>成本采样</span><time>{formatDate(site.ranking_sample_at)}</time></div><div><span>排序模式</span><strong>{site.ranking_policy.cost_enabled ? "账号成本" : "综合评分"}</strong></div></div> : null}
+                {site.ranking_sample_error ? <div className="site-error" role="alert"><Unplug size={14} aria-hidden="true" /><span>{site.ranking_sample_error}</span></div> : null}
                 {site.last_error ? (
                   <div className="site-error" role="alert">
                     <Unplug size={14} aria-hidden="true" />
@@ -403,33 +400,47 @@ export function SitesPage() {
               </>
             ) : null}
 
-            <div className="form-divider"><SlidersHorizontal size={15} aria-hidden="true" /><span>异常占比（1b）</span></div>
-            <div className="setting-inline">
-              <span>将上游可观测异常占比纳入综合评分（需 Sub2API 监控开启）</span>
-              <Switch checked={editor.values.error_dimension_enabled}
-                onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, error_dimension_enabled: checked } })}
-                label="启用异常维度" />
+
+            <div className="form-divider"><SlidersHorizontal size={15} aria-hidden="true" /><span>账号成本排序</span></div>
+            <div className="setting-inline"><span>按可比较的账号账面成本排序</span><Switch
+              checked={editor.values.ranking_policy.cost_enabled}
+              onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, score_normalization_enabled: checked || editor.values.score_normalization_enabled, ranking_policy: { ...editor.values.ranking_policy, cost_enabled: checked } } })}
+              label="启用成本排序" /></div>
+            <p className="field-hint">按相同模型、服务等级、请求规模与输出占比构建共同成本篮子。使用账号统计费用，不使用用户扣费；这是账面成本，未与源站账单核对。启用后替代倍率和缓存加权，样本不足时保留当前优先级。</p>
+            <div className="form-grid two">
+              <Field label="成本统计窗口（秒）" hint="300 至 86400">
+                <NumberInput value={editor.values.ranking_policy.window_seconds} min={300} max={86400} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, ranking_policy: { ...editor.values.ranking_policy, window_seconds: value } } })} />
+              </Field>
+              <Field label="最少请求数" hint="与 Token 门槛同时满足">
+                <NumberInput value={editor.values.ranking_policy.min_requests} min={1} max={10000} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, ranking_policy: { ...editor.values.ranking_policy, min_requests: value } } })} />
+              </Field>
+              <Field label="最少输入及缓存 Token">
+                <NumberInput value={editor.values.ranking_policy.min_tokens} min={1} max={10000000} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, ranking_policy: { ...editor.values.ranking_policy, min_tokens: value } } })} />
+              </Field>
+              <Field label="成本合档比例" hint="0.02 表示与本档最低成本相差不超过 2% 时并列">
+                <NumberInput value={editor.values.ranking_policy.relative_band} min={0.001} max={1} step="any" onChange={(value) => setEditor({ ...editor, values: { ...editor.values, ranking_policy: { ...editor.values.ranking_policy, relative_band: value } } })} />
+              </Field>
+              <Field label="成本采样分页预算" hint="每账号最多页数，每页100条；窗口不完整时不更新成本排名">
+                <NumberInput value={editor.values.ranking_policy.page_budget} min={1} max={200} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, ranking_policy: { ...editor.values.ranking_policy, page_budget: value } } })} />
+              </Field>
             </div>
-            {editor.values.error_dimension_enabled ? (
-              <div className="form-grid two">
-                <Field label="异常权重" hint="0 至 100，越大越偏向低异常率账号">
-                  <NumberInput value={editor.values.error_priority_weight} min={0} max={100} step="any"
-                    onChange={(value) => setEditor({ ...editor, values: { ...editor.values, error_priority_weight: value } })} />
-                </Field>
-                <Field label="统计窗口" hint="300 至 86400 秒">
-                  <NumberInput value={editor.values.error_window_seconds} min={300} max={86400}
-                    onChange={(value) => setEditor({ ...editor, values: { ...editor.values, error_window_seconds: value } })} />
-                </Field>
-                <Field label="页数预算" hint="每轮拉取上限页数，1 到 200">
-                  <NumberInput value={editor.values.error_page_budget} min={1} max={200}
-                    onChange={(value) => setEditor({ ...editor, values: { ...editor.values, error_page_budget: value } })} />
-                </Field>
-                <Field label="请求数门槛" hint="达到此请求数才视为满置信度">
-                  <NumberInput value={editor.values.error_request_threshold} min={1} max={10000}
-                    onChange={(value) => setEditor({ ...editor, values: { ...editor.values, error_request_threshold: value } })} />
-                </Field>
-              </div>
-            ) : null}
+            <div className="form-divider"><SlidersHorizontal size={15} aria-hidden="true" /><span>低样本账号限时试用</span></div>
+            <div className="setting-inline"><span>自动安排健康账号试用</span><Switch checked={editor.values.ranking_policy.trial_enabled}
+              onChange={(checked) => setEditor({ ...editor, values: { ...editor.values, score_normalization_enabled: checked || editor.values.score_normalization_enabled, ranking_policy: { ...editor.values.ranking_policy, trial_enabled: checked } } })}
+              label="启用限时试用" /></div>
+            <p className="field-hint">每站点同时最多试用一个低样本账号，将其临时优先级设为0，结束后恢复。仅限测活正常、开启自动排序且未启用分组保护的账号，每账号最多一次。观察模式不启动试用。配置的试用时长与间隔之比不超过5%，不保证5%的请求流量；会话粘性和上游调度仍然有效。</p>
+            <p className="field-hint">费用阈值是按采样检查的停止条件，不是硬预算；在途请求可能继续计费。服务停机或上游不可达会延迟恢复，重启后会继续恢复。</p>
+            <div className="form-grid two">
+              <Field label="单次试用时长（秒）" hint="30 至 600">
+                <NumberInput value={editor.values.ranking_policy.trial_seconds} min={30} max={600} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, ranking_policy: { ...editor.values.ranking_policy, trial_seconds: value } } })} />
+              </Field>
+              <Field label="站点试用间隔（秒）" hint="至少为试用时长的20倍">
+                <NumberInput value={editor.values.ranking_policy.trial_interval_seconds} min={600} max={86400} onChange={(value) => setEditor({ ...editor, values: { ...editor.values, ranking_policy: { ...editor.values.ranking_policy, trial_interval_seconds: value } } })} />
+              </Field>
+              <Field label="单次试用费用停止阈值（美元）" hint="账号账面成本，默认 $0.10">
+                <NumberInput value={editor.values.ranking_policy.trial_cost_limit} min={0.001} max={100} step="any" onChange={(value) => setEditor({ ...editor, values: { ...editor.values, ranking_policy: { ...editor.values.ranking_policy, trial_cost_limit: value } } })} />
+              </Field>
+            </div>
           </form>
         ) : null}
       </Modal>

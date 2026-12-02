@@ -84,3 +84,39 @@ running loopback fixture can be reused; its state is reset before the test:
 
 `MockBaseUrl` deliberately accepts only plain HTTP loopback addresses because
 the fixture exposes unauthenticated test-control endpoints.
+
+## Ranking regression tests
+
+Run the focused sorting and cache snapshot tests without a database:
+
+```sh
+go test ./internal/app -run 'Test(PriorityBands|CacheSnapshot)' -count=1
+```
+
+The ranking integration test uses the same explicit administrative connection
+setting as the API suite. It creates and drops its own random `s2am_qa_*`
+database, uses a local HTTP fixture, and never reads the project `.env` file.
+It verifies observation-mode suggestions without upstream or local priority
+writes, priority updates after observation mode is disabled, account API mode
+fields, and sampling failures preserving the original sample timestamps.
+Without the environment variable, this integration test is skipped.
+
+```sh
+S2AM_QA_POSTGRES_ADMIN_URL='postgres://qa_user:qa_password@127.0.0.1:5432/postgres?sslmode=disable' \
+  go test ./internal/app -run TestRankingObservationAndCacheFreshnessIntegration -count=1 -v
+```
+
+The same QA environment also runs `TestCostAndTrialIntegration`: cost-policy
+create/update round trips, removal of the error-ranking columns, scheduler cost
+sampling, log deduplication, cost observation/application, sampling failure
+holding priorities, trial expiry/restart recovery, stopping on site disable,
+observation mode, sample/spend thresholds and stale data, external priority
+changes, and retrying failed restoration. All HTTP traffic goes to an in-process
+fixture; no real upstream or production database is mutated.
+
+```sh
+go test ./internal/upstream -run 'TestCost|TestAccountCost' -count=1
+go test ./internal/app -run 'TestCost|TestRankingPolicy' -count=1
+```
+
+Set `S2AM_QA_POSTGRES_ADMIN_URL` as above to include integration coverage.

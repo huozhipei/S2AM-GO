@@ -30,6 +30,8 @@ const actionNames: Record<string, string> = {
   "priority.reconcile": "重排优先级",
   "account.settings.update": "更新账号配置",
   "account.probe": "账号测活",
+  "account.trial.start": "开始账号试用",
+  "account.trial.finish": "结束账号试用",
   "account.rate_sync": "同步账号倍率",
   "account.priority.reconcile": "调整账号优先级",
   "group.rate_rule.update": "更新分组倍率规则",

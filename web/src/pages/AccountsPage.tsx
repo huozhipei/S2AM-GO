@@ -398,6 +398,8 @@ export function AccountsPage() {
             </span><span>探测状态</span><span>倍率</span><span>缓存率</span><span>余额</span><span className="cell-priority">优先级</span><span className="cell-automation">自动化</span><span className="sr-only">操作</span>
           </TableHead>
           {sortedAccounts.map((account) => {
+            const scoreEnabled = account.priority_enabled && account.score_normalization_enabled;
+            const observing = scoreEnabled && account.score_observe_mode;
             const sourceBaseURL = effectiveSourceBaseURL(account);
             const sourceCredentialInvalid = account.source_type === "newapi" && account.source_credential_state === "invalid";
             return (
@@ -476,7 +478,16 @@ export function AccountsPage() {
 
                 <Cell label="优先级" className="account-priority cell-priority">
                   <strong>{account.priority}</strong>
-                  {account.guard_holding ? <Badge tone="warning">保护中</Badge> : <span>{account.priority_enabled ? "自动排序" : "固定"}</span>}
+                  {account.guard_holding ? <Badge tone="warning">保护中</Badge> : null}
+                  {observing ? <Badge tone="warning">观察中 · 未应用</Badge> : <span>{account.priority_enabled ? "自动排序" : "固定"}</span>}
+                  {scoreEnabled ? (
+                    <span title={account.score_suggest_at ? `建议计算于 ${formatDate(account.score_suggest_at)}` : undefined}>
+                      {account.score_suggest_priority != null ? `建议优先级 ${account.score_suggest_priority}` : "等待评分"}
+                    </span>
+                  ) : null}
+                  {scoreEnabled && account.score_suggest_reason ? <span title={account.score_suggest_reason}>{account.score_suggest_reason}</span> : null}
+                  {account.cost_snapshot?.sampled_at ? <span title={`采样于 ${formatDate(account.cost_snapshot.sampled_at)}；${account.cost_snapshot.message ?? "账号账面统计，非源站扣款对账"}`}>成本样本 {account.cost_snapshot.requests} 次 · ${account.cost_snapshot.cost.toFixed(4)}</span> : null}
+                  {account.trial_state?.status === "active" || account.trial_state?.status === "restoring" ? <Badge tone="warning">{account.trial_state.status === "active" ? "限时试用中" : "等待恢复优先级"}</Badge> : null}
                 </Cell>
 
                 <Cell label="自动化">

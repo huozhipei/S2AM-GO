@@ -157,3 +157,64 @@ func TestAssignWeightedPrioritiesUsesMeanCacheForMissingSamples(t *testing.T) {
 		t.Fatalf("missing cache rate should use the mean of known samples: %#v", accounts)
 	}
 }
+
+func TestPriorityBandsAreIndependentOfInputOrder(t *testing.T) {
+	permutations := [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
+	for _, normalized := range []bool{true, false} {
+		for _, order := range permutations {
+			// 相邻分数差在阈值内，首尾差超过阈值，ID 顺序与分数相反。
+			delta := 0.04
+			if !normalized {
+				delta = 0.75e-9
+			}
+			accounts := make([]reconcileAccount, 0, 3)
+			for _, index := range order {
+				accounts = append(accounts, reconcileAccount{
+					RemoteID: int64(3 - index), Rate: float(1 + float64(index)*delta), PriorityEnabled: true,
+				})
+			}
+			buildReconcilePlanWithOptions(accounts, reconcilePlanOptions{
+				Start: 1, Step: 1, NormEnabled: normalized, CacheEnabled: true,
+				ReferenceRate: float(1), RateWeight: 1, BandThreshold: 0.05,
+			})
+			for _, account := range accounts {
+				want := 1
+				if account.RemoteID == 1 {
+					want = 2
+				}
+				if account.Desired != want {
+					t.Fatalf("normalized=%v order=%v id=%d score=%g priority=%d want=%d",
+						normalized, order, account.RemoteID, account.Score, account.Desired, want)
+				}
+			}
+		}
+	}
+}
+
+func TestCacheSnapshotPreservesSampleTimeAcrossRecomputations(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	latest := now.Add(-10 * time.Minute)
+	// 输入故意乱序，不能把最后一项或计算时间当作最新采样时间。
+	samples := []cacheSample{
+		{At: latest, Input: 20, Read: 180},
+		{At: now.Add(-40 * time.Minute), Input: 10, Read: 90},
+	}
+	for _, calculatedAt := range []time.Time{now, now.Add(5 * time.Minute)} {
+		snapshot := cacheSnapshotFromSamples(samples, calculatedAt, 30*time.Minute)
+		if !snapshot.SampledAt.Equal(latest) || snapshot.Rate == nil || math.Abs(*snapshot.Rate-0.9) > 1e-9 || snapshot.Tokens != 100 {
+			t.Fatalf("recomputed snapshot = %+v", snapshot)
+		}
+	}
+}
+
+func TestCacheSnapshotZeroTrafficKeepsActualSampleTime(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	latest := now.Add(-time.Minute)
+	snapshot := cacheSnapshotFromSamples([]cacheSample{
+		{At: now.Add(-40 * time.Minute), Input: 10, Read: 90},
+		{At: latest, Input: 10, Read: 90},
+	}, now, 30*time.Minute)
+	if snapshot.Rate != nil || snapshot.Tokens != 0 || !snapshot.SampledAt.Equal(latest) {
+		t.Fatalf("zero-traffic snapshot = %+v", snapshot)
+	}
+}

@@ -12,43 +12,39 @@ type User struct {
 }
 
 type Site struct {
-	ID                       string     `json:"id"`
-	OwnerID                  string     `json:"owner_id,omitempty"`
-	Name                     string     `json:"name"`
-	BaseURL                  string     `json:"base_url"`
-	Enabled                  bool       `json:"enabled"`
-	ConnectionState          string     `json:"connection_state"`
-	LastError                *string    `json:"last_error,omitempty"`
-	VersionHint              *string    `json:"version_hint,omitempty"`
-	InventoryIntervalSeconds int        `json:"inventory_interval_seconds"`
-	PriorityStart            int        `json:"priority_start"`
-	PriorityStep             int        `json:"priority_step"`
-	ReconcileIntervalSeconds int        `json:"reconcile_interval_seconds"`
-	CacheRatePriorityEnabled bool       `json:"cache_rate_priority_enabled"`
-	CacheRateWindowSeconds   int        `json:"cache_rate_window_seconds"`
-	RatePriorityWeight       float64    `json:"rate_priority_weight"`
-	CacheRatePriorityWeight  float64    `json:"cache_rate_priority_weight"`
-	ScoreNormalizationEnabled bool     `json:"score_normalization_enabled"`
-	ReferenceRate             *float64 `json:"reference_rate,omitempty"`
-	ScoreBandThreshold        float64  `json:"score_band_threshold"`
-	ScoreDebounceCount        int      `json:"score_debounce_count"`
-	ScoreMinHoldSeconds       int      `json:"score_min_hold_seconds"`
-	ScoreTokenThreshold       int64    `json:"score_token_threshold"`
-	ScoreFreshnessHours       float64  `json:"score_freshness_hours"`
-	ScoreObserveMode          bool     `json:"score_observe_mode"`
-	ErrorDimensionEnabled     bool     `json:"error_dimension_enabled"`
-	ErrorPriorityWeight       float64  `json:"error_priority_weight"`
-	ErrorWindowSeconds        int      `json:"error_window_seconds"`
-	ErrorPageBudget           int      `json:"error_page_budget"`
-	ErrorRequestThreshold     int      `json:"error_request_threshold"`
-	ErrorCoverage             string   `json:"error_coverage"`
-	ErrorLastSyncAt           *time.Time `json:"error_last_sync_at,omitempty"`
-	LastInventoryAt          *time.Time `json:"last_inventory_at,omitempty"`
-	LastReconcileAt          *time.Time `json:"last_reconcile_at,omitempty"`
-	LastCacheSampleAt        *time.Time `json:"last_cache_sample_at,omitempty"`
-	AccountCount             int        `json:"account_count"`
-	EnabledAutomationCount   int        `json:"enabled_automation_count"`
-	CreatedAt                time.Time  `json:"created_at"`
+	RankingPolicy             RankingPolicy `json:"ranking_policy"`
+	RankingSampleAt           *time.Time    `json:"ranking_sample_at,omitempty"`
+	RankingSampleError        *string       `json:"ranking_sample_error,omitempty"`
+	ID                        string        `json:"id"`
+	OwnerID                   string        `json:"owner_id,omitempty"`
+	Name                      string        `json:"name"`
+	BaseURL                   string        `json:"base_url"`
+	Enabled                   bool          `json:"enabled"`
+	ConnectionState           string        `json:"connection_state"`
+	LastError                 *string       `json:"last_error,omitempty"`
+	VersionHint               *string       `json:"version_hint,omitempty"`
+	InventoryIntervalSeconds  int           `json:"inventory_interval_seconds"`
+	PriorityStart             int           `json:"priority_start"`
+	PriorityStep              int           `json:"priority_step"`
+	ReconcileIntervalSeconds  int           `json:"reconcile_interval_seconds"`
+	CacheRatePriorityEnabled  bool          `json:"cache_rate_priority_enabled"`
+	CacheRateWindowSeconds    int           `json:"cache_rate_window_seconds"`
+	RatePriorityWeight        float64       `json:"rate_priority_weight"`
+	CacheRatePriorityWeight   float64       `json:"cache_rate_priority_weight"`
+	ScoreNormalizationEnabled bool          `json:"score_normalization_enabled"`
+	ReferenceRate             *float64      `json:"reference_rate,omitempty"`
+	ScoreBandThreshold        float64       `json:"score_band_threshold"`
+	ScoreDebounceCount        int           `json:"score_debounce_count"`
+	ScoreMinHoldSeconds       int           `json:"score_min_hold_seconds"`
+	ScoreTokenThreshold       int64         `json:"score_token_threshold"`
+	ScoreFreshnessHours       float64       `json:"score_freshness_hours"`
+	ScoreObserveMode          bool          `json:"score_observe_mode"`
+	LastInventoryAt           *time.Time    `json:"last_inventory_at,omitempty"`
+	LastReconcileAt           *time.Time    `json:"last_reconcile_at,omitempty"`
+	LastCacheSampleAt         *time.Time    `json:"last_cache_sample_at,omitempty"`
+	AccountCount              int           `json:"account_count"`
+	EnabledAutomationCount    int           `json:"enabled_automation_count"`
+	CreatedAt                 time.Time     `json:"created_at"`
 }
 
 type GroupSummary struct {
@@ -60,6 +56,8 @@ type GroupSummary struct {
 }
 
 type Account struct {
+	TrialState                   TrialState     `json:"trial_state"`
+	CostSnapshot                 CostSnapshot   `json:"cost_snapshot"`
 	ID                           string         `json:"id"`
 	SiteID                       string         `json:"site_id"`
 	SiteName                     string         `json:"site_name"`
@@ -119,13 +117,12 @@ type Account struct {
 	UptimeWindowEndedAt          *time.Time     `json:"uptime_window_ended_at,omitempty"`
 	UptimeTimeline               string         `json:"uptime_timeline"`
 	Groups                       []GroupSummary `json:"groups"`
-	ScoreLast            *float64   `json:"score_last,omitempty"`
-	ScoreSuggestPriority *int       `json:"score_suggest_priority,omitempty"`
-	ScoreSuggestReason   *string    `json:"score_suggest_reason,omitempty"`
-	ScoreSuggestAt       *time.Time `json:"score_suggest_at,omitempty"`
-	ErrorRate            *float64   `json:"error_rate,omitempty"`
-	ErrorRateRequests    int        `json:"error_rate_requests"`
-	ErrorRateSampledAt   *time.Time `json:"error_rate_sampled_at,omitempty"`
+	ScoreNormalizationEnabled    bool           `json:"score_normalization_enabled"`
+	ScoreObserveMode             bool           `json:"score_observe_mode"`
+	ScoreLast                    *float64       `json:"score_last,omitempty"`
+	ScoreSuggestPriority         *int           `json:"score_suggest_priority,omitempty"`
+	ScoreSuggestReason           *string        `json:"score_suggest_reason,omitempty"`
+	ScoreSuggestAt               *time.Time     `json:"score_suggest_at,omitempty"`
 }
 
 type Identity struct {

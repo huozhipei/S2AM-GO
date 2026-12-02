@@ -96,13 +96,46 @@ func (s *Scheduler) claim(ctx context.Context) (scheduledTask, error) {
 
 	err = s.app.db.QueryRow(ctx, `
 		WITH candidate AS (
-		 SELECT id FROM sites WHERE enabled AND cache_rate_priority_enabled AND next_cache_sample_at<=now() AND (cache_sample_lease_until IS NULL OR cache_sample_lease_until<now())
+		 SELECT id FROM sites WHERE enabled AND (cache_rate_priority_enabled OR score_normalization_enabled) AND next_cache_sample_at<=now() AND (cache_sample_lease_until IS NULL OR cache_sample_lease_until<now())
 		 ORDER BY next_cache_sample_at FOR UPDATE SKIP LOCKED LIMIT 1
 		)
 		UPDATE sites s SET cache_sample_lease_until=now()+interval '2 minutes' FROM candidate c WHERE s.id=c.id RETURNING s.id`,
 	).Scan(&task.ID)
 	if err == nil {
 		task.Kind = "cache-sample"
+		return task, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return task, err
+	}
+
+	err = s.app.db.QueryRow(ctx, `
+		WITH candidate AS (
+		 SELECT s.id FROM sites s WHERE next_trial_check_at<=now() AND (trial_check_lease_until IS NULL OR trial_check_lease_until<now())
+		 AND ((s.enabled AND s.score_normalization_enabled AND NOT s.score_observe_mode AND s.ranking_policy->>'trial_enabled'='true')
+		 OR EXISTS(SELECT 1 FROM account_trial_state t WHERE t.site_id=s.id AND t.status IN ('active','restoring')))
+		 ORDER BY next_trial_check_at FOR UPDATE SKIP LOCKED LIMIT 1
+		)
+		UPDATE sites s SET trial_check_lease_until=now()+interval '30 seconds' FROM candidate c WHERE s.id=c.id RETURNING s.id`,
+	).Scan(&task.ID)
+	if err == nil {
+		task.Kind = "trial-check"
+		return task, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return task, err
+	}
+
+	err = s.app.db.QueryRow(ctx, `
+		WITH candidate AS (
+		 SELECT id FROM sites WHERE enabled AND (ranking_policy->>'cost_enabled'='true' OR ranking_policy->>'trial_enabled'='true')
+		 AND next_ranking_sample_at<=now() AND (ranking_sample_lease_until IS NULL OR ranking_sample_lease_until<now())
+		 ORDER BY next_ranking_sample_at FOR UPDATE SKIP LOCKED LIMIT 1
+		)
+		UPDATE sites s SET ranking_sample_lease_until=now()+interval '3 minutes' FROM candidate c WHERE s.id=c.id RETURNING s.id`,
+	).Scan(&task.ID)
+	if err == nil {
+		task.Kind = "ranking-sample"
 		return task, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
@@ -153,6 +186,10 @@ func (s *Scheduler) execute(ctx context.Context, task scheduledTask) {
 		if err != nil {
 			_, _ = s.app.db.Exec(ctx, `UPDATE sites SET cache_sample_lease_until=NULL,next_cache_sample_at=now()+interval '60 seconds' WHERE id=$1`, task.ID)
 		}
+	case "trial-check":
+		err = s.app.checkAccountTrial(ctx, task.ID)
+	case "ranking-sample":
+		err = s.app.sampleRankingMetrics(ctx, task.ID, "")
 	case "reconcile":
 		_, err = s.app.reconcileSite(ctx, task.ID, "", "")
 		if err != nil {

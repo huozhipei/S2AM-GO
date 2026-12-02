@@ -1,3 +1,26 @@
+export interface RankingPolicy {
+  cost_enabled: boolean;
+  window_seconds: number;
+  min_requests: number;
+  min_tokens: number;
+  relative_band: number;
+  page_budget: number;
+  trial_enabled: boolean;
+  trial_seconds: number;
+  trial_interval_seconds: number;
+  trial_cost_limit: number;
+}
+
+export interface CostSnapshot {
+  coverage?: string;
+  message?: string;
+  sampled_at?: string;
+  requests: number;
+  input_tokens: number;
+  tokens: number;
+  cost: number;
+}
+
 export type Role = "admin" | "user";
 
 export interface User {
@@ -35,6 +58,9 @@ export interface Overview {
 }
 
 export interface Site {
+  ranking_policy: RankingPolicy;
+  ranking_sample_at?: string;
+  ranking_sample_error?: string;
   id: string;
   owner_id?: string;
   name: string;
@@ -59,13 +85,6 @@ export interface Site {
   score_token_threshold: number;
   score_freshness_hours: number;
   score_observe_mode: boolean;
-  error_dimension_enabled: boolean;
-  error_priority_weight: number;
-  error_window_seconds: number;
-  error_page_budget: number;
-  error_request_threshold: number;
-  error_coverage: string;
-  error_last_sync_at?: string;
   last_inventory_at?: string;
   last_reconcile_at?: string;
   last_cache_sample_at?: string;
@@ -75,6 +94,7 @@ export interface Site {
 }
 
 export interface SiteInput {
+  ranking_policy: RankingPolicy;
   name: string;
   base_url: string;
   api_key: string;
@@ -95,11 +115,6 @@ export interface SiteInput {
   score_token_threshold: number;
   score_freshness_hours: number;
   score_observe_mode: boolean;
-  error_dimension_enabled: boolean;
-  error_priority_weight: number;
-  error_window_seconds: number;
-  error_page_budget: number;
-  error_request_threshold: number;
 }
 
 export interface GroupSummary {
@@ -182,7 +197,19 @@ export interface BalanceAlertSettings {
   last_error?: string;
 }
 
+export interface ReconcileResult {
+  evaluated: number;
+  changed: number;
+  failed: number;
+  suggested: number;
+  observe_mode: boolean;
+}
+
 export interface Account {
+  cost_snapshot: CostSnapshot;
+  trial_state: { status?: string; started_at?: string; expires_at?: string; reason?: string };
+  score_normalization_enabled: boolean;
+  score_observe_mode: boolean;
   id: string;
   site_id: string;
   site_name: string;
@@ -246,9 +273,6 @@ export interface Account {
   score_suggest_priority?: number;
   score_suggest_reason?: string;
   score_suggest_at?: string;
-  error_rate?: number;
-  error_rate_requests: number;
-  error_rate_sampled_at?: string;
 }
 
 export interface AccountSettingsInput {
